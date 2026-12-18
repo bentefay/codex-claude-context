@@ -20,7 +20,7 @@
 | [Skill and command front matter](#what-codex-sees) | Partial | Partial | The resolved name, `description` and `argument-hint`. The raw YAML stays out of context. |
 | [Invocation controls](#who-can-load-an-item) | ✅ | ✅ | `disable-model-invocation` and `user-invocable` control discovery and loading. |
 | Arguments | Partial | Partial | The plugin substitutes `$ARGUMENTS`. Positional variables such as `$1` stay literal. |
-| `CLAUDE.md` and `CLAUDE.local.md` | — | — | Use your existing Codex instruction-file configuration. |
+| `CLAUDE.md` and `CLAUDE.local.md` | Opt-in | — | [Codex already supports both as project fallback filenames](https://developers.openai.com/codex/guides/agents-md/#customize-fallback-filenames). Configure `project_doc_fallback_filenames = ["CLAUDE.md", "CLAUDE.local.md"]` in Codex’s `config.toml`. Codex loads at most one file per directory, giving `AGENTS.override.md` and `AGENTS.md` priority. |
 | Claude agents, hooks and MCP server settings | — | — | The plugin does not import these definitions. |
 | Model selection and tool permissions | — | — | Codex keeps its own model and approval settings. |
 
