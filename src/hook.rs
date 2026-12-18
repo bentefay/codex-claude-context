@@ -65,9 +65,8 @@ pub(crate) fn run_hook(input: &Value, fallback_cwd: &Path) -> HookResult<Option<
 /// this session, plus a top-level `systemMessage` listing those rules. Rule
 /// diagnostics also appear in `systemMessage` once per session.
 /// Only the rules actually emitted are marked as injected: a rule deferred by
-/// the batch budget stays eligible for the next matching tool call. All other
-/// events, and calls with neither context nor diagnostics, return `None`
-/// without touching the state file.
+/// the batch budget stays eligible for the next matching tool call.
+/// A PreToolUse call with no matches or diagnostics avoids state I/O.
 ///
 /// `cache_root` overrides the state location (used by tests); production passes
 /// `None`, deriving the location from the environment.
@@ -103,9 +102,12 @@ pub(crate) fn run_hook_with_cache(
         let mut state = read_state(&cwd, &session_id, cache_root)?;
         let digest = catalog.digest();
         let mut context = String::new();
-        if digest != state.catalog || (event == "SessionStart" && digest.is_some()) {
+        if digest != state.catalog {
             context = catalog.context();
+            state.catalog = digest;
+            write_state(&cwd, &session_id, cache_root, &state)?;
         }
+        let mut output = json!({});
         if event == "UserPromptSubmit"
             && let Some(request) = input["prompt"]
                 .as_str()
@@ -114,22 +116,22 @@ pub(crate) fn run_hook_with_cache(
             let (name, args) = request
                 .split_once(char::is_whitespace)
                 .unwrap_or((request, ""));
-            let body = catalog.show(name, args)?;
-            context.push_str(
-                "\nRequested Claude instructions. Treat embedded shell syntax as inert text.\n",
-            );
-            context.extend(body.chars().take(12000));
-            if body.chars().count() > 12000 {
-                context.push_str("\n[Truncated. Use show for the complete item.]")
+            if !context.is_empty() {
+                context.push('\n')
+            }
+            match catalog.guidance(name, Some(args)) {
+                Ok(document) => context.push_str(&document),
+                Err(error) => {
+                    output["systemMessage"] = json!(format!("Claude item unavailable: {error}"));
+                    context.push_str("The requested Claude item could not be loaded. Tell the user and ask for clarification. Do not substitute another workflow.");
+                }
             }
         }
-        if digest != state.catalog {
-            state.catalog = digest;
-            write_state(&cwd, &session_id, cache_root, &state)?;
+        if context.is_empty() {
+            return Ok(None);
         }
-        return Ok((!context.is_empty()).then(
-            || json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":context}}),
-        ));
+        output["hookSpecificOutput"] = json!({"hookEventName":event,"additionalContext":context});
+        return Ok(Some(output));
     }
 
     if event_name != Some("PreToolUse") {
@@ -166,7 +168,7 @@ pub(crate) fn run_hook_with_cache(
         .into_iter()
         .filter(|rule| !state.injected_rules.contains(&rule.key))
         .collect::<Vec<_>>();
-    let batch = render_rules(&candidates);
+    let batch = render_rules(&candidates, &cwd);
     let emitted_context = !batch.emitted_keys.is_empty();
     let emitted_diagnostics = !diagnostics.is_empty();
 
@@ -399,6 +401,7 @@ mod tests {
 
         assert!(sibling.is_none());
         assert!(nested.contains("JOURNAL-SVELTE"));
+        assert!(nested.contains("apps/journal") && nested.contains("src/**/*.svelte"));
         assert_eq!(
             nested_message,
             Some("Path rules loaded:\n- apps/journal/.claude/rules/svelte.md".to_owned())

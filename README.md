@@ -2,7 +2,7 @@
 
 **Use your Claude Code rules, skills and commands in Codex.** This Codex CLI plugin reads the Markdown files you already keep in `.claude/`. Install it once per Codex profile. You can keep using the same files in both tools without copying them or changing your projects.
 
-- **Rules** load automatically when Codex reads or edits a matching file.
+- **Rules** load when a supported tool targets a matching file. Codex sees them on its next model request, after it has chosen that tool call.
 - **Skills and commands** appear in a short list that Codex receives when a session starts. Codex can use the descriptions to choose relevant instructions. To request one yourself, start a prompt with `claude:review src/app.ts`, where `review` is the name of a skill or command.
 
 [Supported features](#which-claude-code-features-work) · [Install](#quick-start) · [Examples](#use-a-skill-or-command) · [Troubleshooting](#troubleshooting) · [Development](#development)
@@ -15,9 +15,10 @@
 | --- | :---: | :---: | --- |
 | [Rules](#how-rules-work) · `.claude/rules/**/*.md` | ✅ | [Opt-in](#personal-and-shared-rules) | The rule body on the first matching tool call. |
 | Rule filters · `paths` | ✅ | Opt-in | Only matching instructions. The plugin checks filename patterns before loading each rule. |
-| [Skills](#use-a-skill-or-command) · `.claude/skills/**/SKILL.md` | ✅ | ✅ | A catalog entry at session start. The instructions load on demand. |
-| [Commands](#use-a-skill-or-command) · `.claude/commands/**/*.md` | ✅ | ✅ | A catalog entry at session start and instructions on demand. Use `claude:NAME` in place of `/NAME`. |
+| [Skills](#use-a-skill-or-command) · `.claude/skills/**/SKILL.md` | ✅ | ✅ | A catalog entry for eligible items at session start. The instructions load on demand. |
+| [Commands](#use-a-skill-or-command) · `.claude/commands/**/*.md` | ✅ | ✅ | A catalog entry for eligible items at session start and instructions on demand. Use `claude:NAME` in place of `/NAME`. |
 | [Skill and command front matter](#what-codex-sees) | Partial | Partial | The resolved name, `description` and `argument-hint`. The raw YAML stays out of context. |
+| [Invocation controls](#who-can-load-an-item) | ✅ | ✅ | `disable-model-invocation` and `user-invocable` control discovery and loading. |
 | Arguments | Partial | Partial | The plugin substitutes `$ARGUMENTS`. Positional variables such as `$1` stay literal. |
 | `CLAUDE.md` and `CLAUDE.local.md` | — | — | Use your existing Codex instruction-file configuration. |
 | Claude agents, hooks and MCP server settings | — | — | The plugin does not import these definitions. |
@@ -25,7 +26,7 @@
 
 ✅ Supported by default · **Opt-in** Requires configuration · **Partial** Selected features only · **—** Unsupported
 
-> **Before enabling the plugin**, review the Claude files in projects you work on. Their descriptions and instructions can reach the model. The plugin treats embedded shell commands as text, but an agent could still act on those instructions. See the [security review](SECURITY.md).
+> **Before enabling the plugin**, review the Claude files in projects you work on. Codex delivers hook text to the model with the **developer** role. This includes catalog descriptions, matching rules and explicitly requested instructions. The plugin treats embedded shell commands as text, but an agent could still act on those instructions. See the [security review](SECURITY.md).
 
 ## Quick start
 
@@ -69,7 +70,7 @@ codex-claude-context list
 codex
 ```
 
-Review the plugin’s hooks in Codex using `/hooks` when prompted. Pick a name from the list and type `claude:NAME` as a normal Codex prompt. If your project only has rules, an empty list is expected. [Check which rules match a file](#how-rules-work) instead.
+Review the plugin’s hooks in Codex using `/hooks` when prompted. Pick a name without a `[background]` or `[disabled]` label and type `claude:NAME` as a normal Codex prompt. If your project only has rules, an empty list is expected. [Check which rules match a file](#how-rules-work) instead.
 
 **Using Orca?** Orca may launch Codex with a different profile directory (`CODEX_HOME`) or executable search path (`PATH`) from your terminal. Register the plugin in the profile Orca uses and make sure Orca can find the executable. Personal Claude files still come from your home directory.
 
@@ -93,7 +94,7 @@ Suppose `.claude/commands/team/plan.md` contains this Markdown.
 ```md
 ---
 description: Plan a change and identify tests
-argument-hint: <change>
+argument-hint: [change]
 ---
 Propose a plan for $ARGUMENTS. Include one regression test.
 ```
@@ -101,18 +102,35 @@ Propose a plan for $ARGUMENTS. Include one regression test.
 **At session start**, the plugin adds this line to the catalog that Codex receives.
 
 ```text
-project commands team/plan <change> Plan a change and identify tests
+["team/plan","commands","project","[change]","Plan a change and identify tests"]
 ```
 
-The line gives the scope, item type, name, argument hint and description. Codex can see what the command is for before it reads the instructions. The plugin ignores other header fields such as `model` and `allowed-tools`.
+The fields are name, item type, scope, argument hint and description. Codex can see what the command is for before it reads the instructions. The plugin ignores other header fields such as `model` and `allowed-tools`.
 
-**When you send** `claude:team/plan adding a cache`, the plugin sends these instructions alongside your prompt.
+**When you send** `claude:team/plan adding a cache`, the plugin sends a JSON document alongside your prompt. Its `body` field contains the following text.
 
 ```text
 Propose a plan for adding a cache. Include one regression test.
 ```
 
 Each literal `$ARGUMENTS` becomes the text after the name. If the body has no placeholder, the plugin appends the arguments at the end. It strips the YAML header in either case.
+
+**When Codex picks a skill or command itself**, it can run `codex-claude-context read team/plan`. The instructions arrive as tool output. The plugin leaves `$ARGUMENTS` in this template so Codex can use your message without passing your words through a shell.
+
+Both routes include the source path for resolving relative references, the name, scope, item type and a `truncated` flag. For an example of each message in a real Codex request, see [How Codex receives context](docs/codex-context.md).
+
+### Who can load an item?
+
+Use these top-level flags in the Markdown header of either a skill or a command.
+
+| Header setting | Listed for Codex and available via `read` | You can request it with `claude:NAME` |
+| --- | :---: | :---: |
+| Neither flag set | Yes | Yes |
+| `disable-model-invocation: true` | No | Yes |
+| `user-invocable: false` | Yes, as background guidance | No |
+| Both restrictions set | No | No |
+
+Use simple `true` or `false` values. The plugin reads a subset of YAML. A duplicate or invalid boolean disables both routes for the selected name. These controls govern plugin behavior only. Anyone with file access can still inspect the source with `show`.
 
 ### Discovery and refresh
 
@@ -121,7 +139,7 @@ Each literal `$ARGUMENTS` becomes the text after the name. If the body has no pl
 - **When changes appear.** Each prompt checks for new, changed or removed catalog entries. Loading an item reads its current body from disk. The plugin cannot retract text already sent to the model.
 - **What appears in the Codex skill menu.** The plugin adds `codex-claude-context:load` to read an item by name and `codex-claude-context:reload` to refresh the full list. Imported names stay in the session catalog so projects sharing a Codex profile do not see each other’s entries in the menu.
 
-The short catalog holds about 4.8 KB. The plugin folds indented descriptions onto one line and limits descriptions to 140 characters and hints to 64. A `claude:NAME` prompt includes up to 12,000 characters of the body. Use the [inspection commands](#inspect-files-from-a-terminal) for the full list or a longer body.
+The short catalog holds 4,800 bytes. It shortens descriptions before dropping entries. The plugin folds indented descriptions onto one line and limits descriptions to 140 characters and hints to 64. Both loading routes include up to 12,000 characters of the body. Use the [inspection commands](#inspect-files-from-a-terminal) for the full list or a longer body.
 
 ## How rules work
 
@@ -143,7 +161,9 @@ The patterns are relative to `apps/journal/`, the directory containing `.claude/
 codex-claude-context rules apps/journal/src/App.svelte
 ```
 
-The output should include the path to `frontend.md`. The first time a supported tool touches a matching file such as `App.svelte`, Codex receives the instruction and shows you the loaded rule’s path. A sibling file such as `apps/portfolio/src/App.svelte` does not match this rule.
+The output should include the path to `frontend.md`. When a tool first targets `App.svelte`, Codex shows you the loaded rule’s path. On the next model request, Codex receives the rule and a scope note so it can check the preceding action. A sibling file such as `apps/portfolio/src/App.svelte` does not match this rule.
+
+**If a rule must guide the first edit**, ask Codex to read the file before editing, or put the requirement in your existing startup instructions such as `AGENTS.md`. Use sandbox and approval settings for actions you need to prevent.
 
 - **Search direction matters.** Rule discovery starts where you launched Codex and follows the touched path down into nested directories. It never searches parents. Start at the repository root to include root rules.
 - **Matching rules accumulate.** A rule without `paths` applies to any touched file in its directory tree. For filters, use one pattern, an inline list or a block list. Supported patterns include `*`, `**`, `?` and `{a,b}`.
@@ -186,7 +206,9 @@ Run these read-only commands from your project. They do not change what the curr
 | Command | What it shows |
 | --- | --- |
 | `codex-claude-context list` | All discovered skills and commands, including items omitted from the short catalog. |
-| `codex-claude-context list --json` | The same entries with their source paths. |
+| `codex-claude-context list --json` | The same entries with source paths and invocation flags. |
+| `codex-claude-context list --model` | The complete list of model-invocable items in JSON. |
+| `codex-claude-context read team/plan` | Guidance for Codex with the original argument placeholders. |
 | `codex-claude-context show team/plan 'adding a cache'` | The full command body with arguments substituted. Quote arguments for your shell. |
 | `codex-claude-context rules src/app.ts docs/guide.md` | Paths to rules matching either file, including rules already loaded. |
 
@@ -233,7 +255,7 @@ timeout = 10
 
 # Resume refreshes the catalog while retaining injected rules.
 [[hooks.SessionStart]]
-matcher = "startup|resume|clear|compact"
+matcher = "startup|resume|clear|compact|fork"
 
 [[hooks.SessionStart.hooks]]
 additionalContextLimit = 18000

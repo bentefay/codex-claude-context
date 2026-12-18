@@ -10,7 +10,7 @@
             "additionalContextLimit": 18000
           }
         ],
-        "matcher": "startup|resume|clear|compact"
+        "matcher": "startup|resume|clear|compact|fork"
       }
     ],
     "UserPromptSubmit": [

@@ -24,12 +24,12 @@ fn main() {
         }
         (Some("--help" | "-h"), None) => {
             println!(
-                "{name} {}\n\nUsage: {name} [hook | list [--json] | show NAME [ARGS...] | rules PATH... | --help | --version | --self-test]\n\nReads a Codex hook payload from stdin and writes hook output to stdout.",
+                "{name} {}\n\nUsage: {name} [hook | list [--json | --model] | read NAME | show NAME [ARGS...] | rules PATH... | --help | --version | --self-test]\n\nReads a Codex hook payload from stdin and writes hook output to stdout.",
                 env!("CARGO_PKG_VERSION")
             );
             return;
         }
-        (Some("list" | "show" | "rules"), _) => {
+        (Some("list" | "read" | "show" | "rules"), _) => {
             match codex_claude_context::inspect(&args) {
                 Ok(text) => println!("{text}"),
                 Err(error) => {

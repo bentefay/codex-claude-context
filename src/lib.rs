@@ -98,9 +98,16 @@ pub fn inspect(args: &[String]) -> HookResult<String> {
         [action, flag] if action == "list" && flag == "--json" => {
             Ok(catalog::Catalog::discover(&cwd).list(true))
         }
+        [action, flag] if action == "list" && flag == "--model" => {
+            Ok(catalog::Catalog::discover(&cwd).model_list())
+        }
+        [action, name] if action == "read" => catalog::Catalog::discover(&cwd).guidance(name, None),
         [action, name, rest @ ..] if action == "show" => {
             catalog::Catalog::discover(&cwd).show(name, &rest.join(" "))
         }
-        _ => Err("expected list [--json], show NAME [ARGS...] or rules PATH...".into()),
+        _ => Err(
+            "expected list [--json | --model], read NAME, show NAME [ARGS...] or rules PATH..."
+                .into(),
+        ),
     }
 }

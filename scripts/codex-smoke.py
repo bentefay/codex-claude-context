@@ -24,13 +24,56 @@ class Responses(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         message = dict(type="message", id="msg_1", role="assistant", status="completed",
                        content=[dict(type="output_text", text="ok")])
-        if len(self.requests)==1:
-            message = dict(type="function_call", id="fc1", call_id="c1", name="exec_command",
-                           arguments=json.dumps(dict(cmd="cat sample.txt")))
+        # Script exactly two harmless tool calls. The fixture makes no claim
+        # about whether a live model would choose them.
+        calls = ["cat sample.txt", "codex-claude-context read inspect-fixture"]
+        index = len(self.requests) - 1
+        if index < len(calls):
+            message = dict(type="function_call", id=f"fc{index}", call_id=f"c{index}", name="exec_command",
+                           arguments=json.dumps(dict(cmd=calls[index], login=False)))
         for event in [dict(type="response.created", response=dict(id="r1")),
                       dict(type="response.output_item.done", output_index=0, item=message),
                       dict(type="response.completed", response=dict(id="r1", status="completed", output=[message]))]:
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+
+
+def message_with(items, role, marker):
+    hits = [(index, part["text"]) for index, item in enumerate(items)
+            if item.get("role") == role for part in item["content"]
+            if marker in part.get("text", "")]
+    assert len(hits) == 1, (role, marker, len(hits))
+    return hits[0]
+
+
+def verify_requests(requests):
+    assert len(requests) == 4
+    first, followup, tool_read, explicit = [request["input"] for request in requests]
+    message_with(first, "user", "ProjectWitness")
+    message_with(first, "developer", NAME + ":load")
+    message_with(first, "user", "NativeBody")
+    catalog_index, catalog = message_with(first, "developer", "CatalogWitness")
+    assert catalog_index < message_with(first, "user", "$native-probe please")[0]
+    assert "inspect-fixture" in catalog and " read NAME" in catalog
+    assert "RuleWitness" not in json.dumps(first)
+    for items in (first, followup, tool_read):
+        assert "BodyWitness" not in json.dumps(items)
+        assert "HiddenWitness" not in json.dumps(items)
+    call = next(i for i, item in enumerate(followup) if item.get("call_id") == "c0")
+    rule, text = message_with(followup, "developer", "RuleWitness")
+    result = next(i for i, item in enumerate(followup) if item["type"] == "function_call_output")
+    assert call < rule < result and "sample.txt" in text
+    assert "Path rules loaded" not in json.dumps(followup)
+    assert "ImplicitWitness" not in json.dumps(followup)
+    assert any("ImplicitWitness" in item.get("output", "") for item in tool_read
+               if item["type"] == "function_call_output"), str(tool_read[-1])[:500]
+    message_with(tool_read, "developer", "RuleWitness")
+    prompt, _ = message_with(explicit, "user", "claude:demo argument")
+    body, text = message_with(explicit, "developer", "BodyWitness argument")
+    assert prompt < body and "NativeBody" not in json.dumps(explicit)
+    document = json.loads(text.splitlines()[-1])
+    assert document["name"] == "demo" and document["source"].endswith("/demo.md")
+    assert document["body"] == "BodyWitness argument"
+    print("Verified native and imported context roles, order, scope, and lazy reads")
 
 
 def smoke(root):
@@ -50,9 +93,17 @@ def smoke(root):
     for directory in [".agents/plugins", "plugin"]:
         shutil.copytree(ROOT / directory, source / directory)
     (repo / ".git").mkdir()
+    (repo / "AGENTS.md").write_text("ProjectWitness")
+    native = repo / ".agents/skills/native-probe"
+    native.mkdir(parents=True)
+    (native / "SKILL.md").write_text("---\nname: native-probe\ndescription: Test native selection\n---\nNativeBody")
+    skill = repo / ".claude/skills/inspect-fixture"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\ndescription: Read a fixture\n---\nImplicitWitness")
     commands = repo / ".claude/commands"
     commands.mkdir(parents=True)
     (commands / "demo.md").write_text("---\ndescription: CatalogWitness\n---\nBodyWitness $ARGUMENTS")
+    (commands / "manual.md").write_text("---\ndisable-model-invocation: true\ndescription: HiddenWitness\n---\nManual")
     (repo / "sample.txt").write_text("sample")
     (repo / ".claude/rules").mkdir()
     (repo / ".claude/rules/sample.md").write_text("---\npaths: sample.txt\n---\nRuleWitness")
@@ -97,17 +148,10 @@ request_max_retries = 0
 stream_max_retries = 0
 """)
         try:
-            for prompt in ("Hello", "claude:demo argument"):
+            for prompt in ("$native-probe please", "claude:demo argument"):
                 codex(trust, "exec", "--skip-git-repo-check", "--ephemeral", "-c", 'model_provider="fixture"',
                       "-m", "gpt-5", prompt)
-                request = json.dumps(Responses.requests[-1]["input"])
-                assert "CatalogWitness" in request, request[-1500:]
-                assert ("BodyWitness" in request) == prompt.startswith("claude:")
-                if prompt=="Hello":
-                    assert "RuleWitness" not in json.dumps(Responses.requests[0]["input"])
-                    assert "RuleWitness" in request, request[-1200:]
-                else:
-                    assert "BodyWitness argument" in request
+            verify_requests(Responses.requests)
         finally:
             mock.shutdown()
     assert not (profile / "skills/demo").exists()
