@@ -1,53 +1,162 @@
 # codex-claude-context
 
-Use existing Claude rules, skills and commands in Codex without adding files to the projects you work on. One plugin calls a local Rust binary. It loads matching rules on tool use, advertises a short catalog on session start and loads requested instructions on demand. It leaves `CLAUDE.md` handling to your existing configuration.
+Use your existing Claude Code rules, skills and commands in Codex. Install the plugin once per Codex profile. It reads Markdown in place and leaves your repositories and personal skill directories unchanged.
 
-This MIT fork builds on [Augustin BENGOLEA's codex-path-rules](https://github.com/bengous/codex-path-rules). The catalog and reload workflow were inspired by [vforge/claude-skills-to-codex](https://github.com/vforge/claude-skills-to-codex). See [LICENSE](LICENSE), [dependency notices](THIRD_PARTY_LICENSES) and the [security review](SECURITY.md).
+**Rules load when Codex touches a matching path.** Skills and commands appear in a short catalog at session start. To load one explicitly, start a Codex prompt with `claude:NAME`, for example `claude:review src/app.ts`.
 
-## Use the plugin
+## Which Claude Code features work?
 
-Start in a trusted checkout of this fork with Nix flakes enabled. The build uses the pinned devenv shell. The plugin requires the binary on a trusted PATH inherited by Codex. For a temporary PATH in your current shell, run
+| Claude Code feature | Support | How it works in Codex |
+| --- | --- | --- |
+| Project rules in `.claude/rules/**/*.md` | Automatic | The first matching tool call loads the rule. A rule without `paths:` applies to any touched path in its scope. |
+| Nested rules in a monorepo | Automatic | Codex checks directories along the touched path. Each rule matches relative to the directory containing its `.claude` folder. |
+| Rule filters in `paths:` | Supported | Use a single glob, an inline list or a block list. Patterns support `*`, `**`, `?` and `{a,b}`. |
+| Personal or shared rules | Opt-in | Add `~/.claude/rules` or other directories to [the extra rules setting](#personal-and-shared-rules). |
+| Project and personal skills | Automatic discovery | Reads `.claude/skills/**/SKILL.md` in the project and your home directory. Load the body on demand with `claude:NAME`. |
+| Markdown commands and slash commands | Partial | Reads `.claude/commands/**/*.md`. Use `claude:team/plan` for `team/plan.md`. The plugin does not register `/team/plan` in Codex. |
+| Command arguments | Partial | Replaces each literal `$ARGUMENTS` with the supplied text, or appends the text if the placeholder is absent. Positional variables such as `$1` stay literal. |
+| Skill and command front matter | Partial | Reads `name`, `description` and `argument-hint`, including indented descriptions. Complex YAML is unsupported. |
+| Project overrides | Automatic | For a skill or command name, the closest project definition wins over the personal one. Matching rules accumulate. |
+| Changes during a session | Automatic for skills and commands | Each prompt checks for catalog changes. Loading an item reads its latest body. Already loaded rules stay in context until reset. |
+| `CLAUDE.md` and `CLAUDE.local.md` | External | Keep your existing Codex instruction-file configuration. This plugin does not read those files. |
+| Claude hooks, agents, model selection and permissions | Unsupported | The plugin does not import Claude settings, launch agents or grant tool permissions. |
+| Embedded shell commands | Never executed by the plugin | Shell syntax stays in the Markdown as text. Review instructions before letting an agent act on them. |
+
+## Quick start
+
+You need Git, Nix with flakes enabled, and a Codex CLI with plugin and hook support. The integration test uses Codex CLI 0.177.4. Older versions may lack [tool hook context support](https://github.com/openai/codex/pull/20692).
+
+### 1. Build the binary
+
+If you already have this checkout, start in its root and skip the first two commands.
 
 ```sh
-cli/bin/run check
-cli/bin/run build
+git clone https://github.com/bentefay/codex-claude-context.git
+cd codex-claude-context
+./cli/bin/run check
+./cli/bin/run build
 export PATH="$PWD/target/release:$PATH"
 codex-claude-context --self-test
 ```
 
-To enable the plugin in the selected Codex profile, run the following from the same checkout. These two commands change that profile. Review the hooks in Codex before trusting them.
+The export lasts for this shell. For other sessions, put the verified binary on a trusted `PATH` inherited by Codex.
+
+### 2. Enable the plugin
+
+Run these commands from the same checkout. They update the selected Codex profile. Review the hooks in `/hooks` when prompted.
 
 ```sh
 codex plugin marketplace add "$PWD"
 codex plugin add codex-claude-context@claude-context
 ```
 
-Use the same `CODEX_HOME` and PATH that your Codex client uses. Orca can run with a separate profile and a different PATH from your shell. The plugin reads global Claude files from the user home independently of `CODEX_HOME`. It never populates any user's skill directory. Start Codex in the consumer worktree. Tested with Codex CLI 0.177.4. Older clients may lack plugin hooks or support for `PreToolUse` context ([openai/codex#20692](https://github.com/openai/codex/pull/20692)).
+**Using Orca?** Check that the shell installing the plugin uses the same `CODEX_HOME` as the Orca session and that Orca can find the binary on its `PATH`. Personal Claude files always come from your home directory. Worktrees can share a Codex profile without sharing their project catalogs.
 
-## Discover and use instructions
+### 3. Check your project
 
-From the project directory, inspect what Codex can see without changing session state.
+From the project where you use Claude Code, run `codex-claude-context list` to see the available skills and commands. Then start a new Codex session there. Start at the project root if you want its rules to apply.
 
-```sh
-codex-claude-context list
-codex-claude-context list --json
-codex-claude-context show review
-codex-claude-context show team/plan 'add a cache test'
-codex-claude-context rules src/app.ts docs/guide.md
+## Use a skill or command
+
+Suppose your project has `.claude/commands/team/plan.md` with this content.
+
+```md
+---
+description: Plan a change and identify tests
+argument-hint: <change>
+---
+Propose a plan for $ARGUMENTS. Include one regression test.
 ```
 
-- Type `claude:team/plan add a cache test` at the start of a normal Codex prompt. The prompt hook inserts the requested body and substitutes literal `$ARGUMENTS` once per occurrence. It appends arguments if there is no placeholder. The binary does no shell evaluation. Quote CLI arguments for your own shell.
-- The native skills `codex-claude-context:load` and `codex-claude-context:reload` let Codex read an item or refresh the full list. Individual imported items appear in the session catalog. Generating individual native wrappers under a shared profile would expose project names and paths to other worktrees.
-- The catalog includes recursive `.claude/skills/**/SKILL.md` and `.claude/commands/**/*.md`. It searches from the starting directory up to the nearest Git root (including a worktree's `.git` file), then the user home. Outside Git it uses the starting directory and home. Closest scope wins by name, then skills before commands, then sorted paths.
-- Front matter supports simple `name`, `description` and `argument-hint` fields including indented description lines. The default name is the relative skill directory or command path without `.md`, using forward slashes. The loader ignores Claude permissions, model settings and hooks. It does not implement general YAML, Claude slash commands or positional expansion.
-- Each prompt rechecks metadata and refreshes changed catalogs, including removals. Bodies are read from disk on request. The hook sends about 4.8 KB of catalog metadata and up to 12,000 characters of a requested body. Use `list --json` for the full index and source paths, and `show` for complete text. Treat all project content as untrusted.
+Send this as a normal Codex prompt, starting at the first character.
+
+```text
+claude:team/plan adding a cache
+```
+
+Codex receives the following instructions alongside your prompt.
+
+```text
+Propose a plan for adding a cache. Include one regression test.
+```
+
+Skills use the same syntax. For example, `.claude/skills/review/SKILL.md` becomes `claude:review` unless its front matter specifies a different `name`.
+
+The Codex skill menu has two entries for this plugin. Choose `codex-claude-context:load` to read an item by name or `codex-claude-context:reload` to refresh the full list. Individual project items stay in the session catalog so their names and paths do not appear in other worktrees’ menus.
+
+### How names are resolved
+
+1. The plugin searches the current directory and its ancestors up to the nearest Git root, including a worktree’s `.git` file. Outside Git, it searches only the current directory before checking your home directory.
+2. Within each scope, it scans skills before commands, in sorted path order. The first definition of a name wins.
+3. A front matter `name` overrides the default name. Otherwise the plugin uses the relative skill directory or command path without `.md`, with forward slashes for nested items.
+
+The session catalog is limited to about 4.8 KB. An explicit prompt request includes up to 12,000 characters of the item body. Use the CLI to inspect longer entries or find an item omitted from the short catalog.
+
+### Inspect without changing session state
+
+| Run in your project | Result |
+| --- | --- |
+| `codex-claude-context list` | Show all discovered names, scopes, argument hints and descriptions. |
+| `codex-claude-context list --json` | Include source paths so you can check which definition won. |
+| `codex-claude-context show team/plan 'adding a cache'` | Preview the full body with arguments substituted. Quote arguments for your shell. |
+| `codex-claude-context rules src/app.ts docs/guide.md` | List rules matching either path, regardless of what the session has already loaded. |
+
+## How rules work
+
+A rule in `apps/journal/.claude/rules/frontend.md` might contain the following Markdown.
+
+```md
+---
+paths:
+  - "src/**/*.css"
+  - "src/**/*.svelte"
+---
+
+Keep component styles in the matching stylesheet.
+```
+
+When Codex edits `apps/journal/src/App.svelte`, the plugin sends the rule body to the model and shows you the loaded rule’s path. Editing `apps/portfolio/src/App.svelte` does not load the journal rule.
+
+Rule discovery starts at the hook’s working directory and follows the touched path **down** into nested scopes. Unlike skill discovery, it never searches parents. It skips unrelated subtrees, symlinked project rule directories and symlinked rule files.
+
+### Personal and shared rules
+
+Set `CODEX_CLAUDE_CONTEXT_EXTRA_DIRS` in the environment that launches Codex. For example, on macOS or Linux you can include your personal rules for one session.
+
+```sh
+CODEX_CLAUDE_CONTEXT_EXTRA_DIRS="$HOME/.claude/rules" codex
+```
+
+Separate multiple directories with `:` on macOS/Linux or `;` on Windows. Relative entries resolve against the hook’s working directory. External rules match relative to that directory. A project’s own `.claude/rules` directory keeps its project scope even when listed explicitly. The plugin deduplicates repeated paths and allows explicitly configured shared directory symlinks.
+
+### Session behavior and limits
+
+- Rules load once per session. Resuming preserves the loaded set. A fresh start, clearing the session, compaction or session end resets it.
+- Each body has a 6,000-character budget including any truncation notice. Each batch has a 12,000-character budget. A deferred rule remains eligible on the next matching call. The plugin preserves code examples and neutralizes literal `</rule>` closers.
+- Invalid rules produce a warning once per session. Hook errors go to stderr and do not block tools. Review the [security limits](SECURITY.md) before enabling hooks in a project you do not trust.
+- State defaults to `~/.cache/codex-claude-context/` and respects `XDG_CACHE_HOME`. To override it, set `CODEX_CLAUDE_CONTEXT_CACHE` to a dedicated, private, absolute directory. Reset events sweep state idle for seven days. A lock becomes stale after 60 seconds.
+
+<details>
+<summary>Which tool calls trigger rules?</summary>
+
+The default matcher covers `Bash`, `apply_patch`, `Edit`, `Write` and `MultiEdit`. The hook reads direct path fields and patch headers. MCP tools require a custom matcher and a direct `path`, `file_path` or `filePath` field.
+
+Bash detection recognizes common readers such as `cat`, `nl`, `less`, `more`, `sed`, `head`, `tail`, `rg` and `grep`. A direct `cd` before `&&` or `;` changes the base for later paths. Redirections, groups and complex conditionals can be missed.
+
+Direct `git diff`, `git show`, `git log` and `git blame` need a literal `--` before pathspecs. For `find`, supply explicit roots before the first predicate or operator. Directory operands expand to at most 200 files each, skipping `.git`, `node_modules`, `dist` and unreadable directories.
+
+</details>
 
 ## Migration and manual hooks
 
-The old `codex-path-rules` binary name remains available as a compatibility build. Both binaries accept plain stdin JSON with no arguments or the `hook` subcommand. New `CODEX_CLAUDE_CONTEXT_EXTRA_DIRS` and `CODEX_CLAUDE_CONTEXT_CACHE` settings take priority over `CODEX_PATH_RULES_EXTRA_DIRS` and `CODEX_PATH_RULES_CACHE`. The new cache namespace and hashed session IDs start fresh. Switch between sessions to avoid duplicate injections. Existing checkout names can stay unchanged.
+Existing `CODEX_PATH_RULES_EXTRA_DIRS` and `CODEX_PATH_RULES_CACHE` settings still work. The corresponding `CODEX_CLAUDE_CONTEXT_*` variables take precedence. The new cache namespace starts fresh, so switch between sessions to avoid duplicate injections.
 
-Use one wiring method. Remove duplicate manual registrations when switching to the plugin. For manual wiring, put the following in the active profile's `config.toml` (normally `~/.codex/config.toml`). The plugin supplies the same hooks plus the two native skills.
+Choose either the plugin or manual hooks. Remove duplicate manual registrations when enabling the plugin. Manual wiring uses the same hook events but omits the two native skills.
 
+<details>
+<summary>Manual configuration for the active Codex profile</summary>
+
+Add the following to the active profile’s `config.toml` (normally `~/.codex/config.toml`). The binary accepts hook JSON on stdin with the `hook` subcommand or no arguments.
 
 ```toml
 [features]
@@ -100,97 +209,29 @@ timeout = 10
 statusMessage = "Resetting path rules"
 ```
 
-Codex requires project-local hooks to be trusted before they run. Use `/hooks` in the Codex CLI when prompted.
-
-Nested project rules are discovered automatically and do not need extra configuration. To load shared rule directories outside the current project, set `CODEX_CLAUDE_CONTEXT_EXTRA_DIRS` in the environment that launches Codex:
-
-```sh
-CODEX_CLAUDE_CONTEXT_EXTRA_DIRS="$HOME/.claude/rules" codex
-```
-
-`$HOME/.claude/rules` is Claude Code's user-level rules directory. You can use any existing custom directory instead.
-
-Multiple directories use the platform path separator (`:` on macOS/Linux, `;` on Windows). For example, on macOS/Linux:
-
-```sh
-CODEX_CLAUDE_CONTEXT_EXTRA_DIRS="$HOME/work/agent-rules:$HOME/.claude/rules" codex
-```
-
-On macOS/Linux, you can also pin the variable on the hook command itself:
-
-```toml
-[[hooks.PreToolUse.hooks]]
-additionalContextLimit = 18000
-type = "command"
-command = "CODEX_CLAUDE_CONTEXT_EXTRA_DIRS=$HOME/work/agent-rules codex-claude-context"
-timeout = 10
-```
-
-## Rule Files
-
-Create Markdown files under `.claude/rules/`:
-
-```md
----
-paths:
-  - "src/**/*.css"
-  - "src/**/*.svelte"
----
-
-# Frontend rules
-
-Keep component styles in the matching stylesheet.
-```
-
-In a monorepo, a rule at `apps/journal/.claude/rules/svelte.md` uses paths relative to `apps/journal`. For example, `src/**/*.svelte` matches `apps/journal/src/App.svelte` but not `apps/portfolio/src/App.svelte`.
-
-When a matching path is touched, Codex receives:
-
-```xml
-<rule>
-# Frontend rules
-
-Keep component styles in the matching stylesheet.
-</rule>
-```
-
-Codex also shows this human-facing message only when the rule is actually injected:
-
-```text
-Path rules loaded:
-- .claude/rules/frontend.md
-```
-
-## Behavior
-
-- Reads Markdown rules recursively under `cwd/.claude/rules/`, then under each nested `.claude/rules/` directory along a touched path. It does not scan unrelated project subtrees. Project rule directory symlinks and symlinked rule files are ignored; explicitly configured shared directory symlinks remain allowed.
-- Matches each project rule relative to the directory that contains its `.claude/` directory. A nested rule without `paths:` applies throughout that nested scope, not the whole project.
-- Also reads Markdown rules from each directory in `CODEX_CLAUDE_CONTEXT_EXTRA_DIRS`, after project-local rules. Relative extra directories resolve against the hook `cwd`. A shared directory outside the project keeps its globs relative to `cwd`; an extra directory that names a project's own `.claude/rules` keeps that directory's project scope instead. Repeated rule paths and aliases are de-duplicated.
-- Supports `paths:` as a scalar, block list, or inline list; globs support `*`, `**`, `?`, and `{a,b}` brace alternation.
-- Rules without front matter apply throughout their rule scope. A leading `---` opens front matter and must have a closing fence.
-- Reports every successfully injected rule through `systemMessage`. Project rule paths are relative to `cwd`; shared external rule paths stay absolute. Already-injected rules stay silent, and deferred rules are reported only when a later batch injects them.
-- Skips malformed rules and empty `paths:` values without blocking the tool call. An unreadable rule directory also leaves valid rules available. Codex shows each rule warning once per session through `systemMessage`; warnings are never added to agent context.
-- Injects each rule once per session; resets on `SessionStart` (startup/clear), `SessionEnd`, and `PostCompact`.
-- Budgets injection at 6000 characters per rule and 12000 per batch. A rule that does not fit the current batch is deferred: it stays eligible and is injected by the next matching tool call, never silently lost.
-- Rule bodies reach the model verbatim, except literal `</rule>` sequences, which are neutralized so a rule cannot break out of its wrapper block.
-- Fails open: hook errors are printed to stderr and never block the tool call.
-- Caches state under `~/.cache/codex-claude-context/` (respects `XDG_CACHE_HOME`; override with `CODEX_CLAUDE_CONTEXT_CACHE`). Session state idle for 7 days is swept on reset events, and lock directories leaked by a killed hook are broken after 60 seconds.
-
-For `Bash`, path detection is intentionally lightweight. It recognizes common read commands such as `cat`, `nl`, `less`, `more`, `sed`, `head`, `tail`, `rg`, and `grep`. A direct `cd <dir>` segment before `&&` or `;` updates the base for later paths. The hook also reads pathspecs after a literal `--` for direct `git diff`, `git show`, `git log`, and `git blame` commands, plus explicit contiguous roots before the first predicate or operator in `find`. For edits, it reads path fields and patch headers from `apply_patch`, `Edit`, `Write`, and `MultiEdit` payloads.
-
-## Known limitations
-
-- Project rule discovery starts at the hook `cwd`; it does not search parent directories or detect a Git root. Start Codex from the intended project root when parent rules must apply.
-- The reference matcher excludes MCP tools because their names and input schemas vary by server. To cover one, add its tool name to the matcher; path extraction can read only direct `path`, `file_path`, or `filePath` fields from an otherwise unrecognized tool input.
-- Bash path extraction is a best-effort lexer, not a full shell parser. Only the commands listed above and direct `cd` segments have dedicated handling; redirections, grouped commands, and complex conditional chains may be missed or misclassified.
-- Git detection handles only direct `git diff`, `git show`, `git log`, and `git blame` commands with a literal `--`. Global Git options, other subcommands, paths before `--`, and `REV:path` are ignored.
-- Find detection reads explicit roots until the first predicate or operator. It does not infer the default `.` root or handle global options.
-- Each directory operand expands to the directory itself and at most 200 files beneath it. `.git`, `node_modules`, `dist`, and unreadable directories are skipped.
+</details>
 
 ## Development
 
-`cli/bin/run doctor` reports the pinned tools. Use `setup` to check and fetch the lock, `audit` for dependency policy, `format` to format, `test` for locked tests, `check` for all CI checks and `build` for release binaries. Network access is required for fresh registry and advisory checks. The development shell is also available with `scripts/devenv shell`.
+Run these commands from the plugin checkout. The developer CLI enters the pinned Nix/devenv shell. Registry and advisory checks need network access.
 
-`cli/bin/run e2e` requires a local Codex CLI. Set `CODEX_REAL_BIN` to its absolute path if a wrapper normally selects a live profile. The test installs the local marketplace only in a disposable home. It queries the app-server, then runs Codex against a loopback Responses fixture to verify catalog, command and rule delivery. It uses synthetic inputs and bypasses hook trust only in the disposable environment.
+| Command | Purpose |
+| --- | --- |
+| `./cli/bin/run doctor` | Report the active tool versions. |
+| `./cli/bin/run audit` | Check locked crate ages, checksums, yanks, RustSec advisories and allowed build targets. |
+| `./cli/bin/run setup` | Run dependency checks and fetch locked sources. |
+| `./cli/bin/run format` | Format Rust code. |
+| `./cli/bin/run test` | Run the locked Rust test suite. |
+| `./cli/bin/run check` | Run dependency policy, ShellCheck, formatting, Clippy, tests and the self-test. |
+| `./cli/bin/run build` | Build release binaries in `target/release/`. |
+| `./cli/bin/run e2e` | Verify the plugin in a disposable Codex profile against a local mock model. |
 
-Release archives include both binary names and license notices. Verify SHA256SUMS before use. Artifacts are unsigned. No published release of the fork is required for the local workflow.
+Use `scripts/devenv shell` for an interactive shell. Safe Chain covers npm in that shell. Cargo has separate checks, including a 48-hour minimum publication age.
+
+The end-to-end test requires a local Codex CLI. Set `CODEX_REAL_BIN` to its absolute path if your wrapper selects a live profile. The test bypasses hook trust only in its temporary environment and checks native skill discovery, catalog delivery, command arguments and rule injection.
+
+Release archives are unsigned. Verify `SHA256SUMS` before use.
+
+## Credits
+
+This MIT fork builds on [Augustin BENGOLEA's codex-path-rules](https://github.com/bengous/codex-path-rules). The catalog and reload workflow were inspired by [vforge/claude-skills-to-codex](https://github.com/vforge/claude-skills-to-codex). See [LICENSE](LICENSE), [dependency notices](THIRD_PARTY_LICENSES) and the [security review](SECURITY.md).
