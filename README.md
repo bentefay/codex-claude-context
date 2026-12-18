@@ -1,34 +1,41 @@
 # codex-claude-context
 
-Use your existing Claude Code rules, skills and commands in Codex. Install the plugin once per Codex profile. It reads Markdown in place and leaves your repositories and personal skill directories unchanged.
+**Use your Claude Code rules, skills and commands in Codex.** This Codex CLI plugin reads the Markdown files you already keep in `.claude/`. Install it once per Codex profile. You can keep using the same files in both tools without copying them or changing your projects.
 
-**Rules load when Codex touches a matching path.** Skills and commands appear in a short catalog at session start. To load one explicitly, start a Codex prompt with `claude:NAME`, for example `claude:review src/app.ts`.
+- **Rules** load automatically when Codex reads or edits a matching file.
+- **Skills and commands** appear in a short list that Codex receives when a session starts. Codex can use the descriptions to choose relevant instructions. To request one yourself, start a prompt with `claude:review src/app.ts`, where `review` is the name of a skill or command.
+
+[Supported features](#which-claude-code-features-work) · [Install](#quick-start) · [Examples](#use-a-skill-or-command) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 ## Which Claude Code features work?
 
-| Claude Code feature | Support | How it works in Codex |
-| --- | --- | --- |
-| Project rules in `.claude/rules/**/*.md` | Automatic | The first matching tool call loads the rule. A rule without `paths:` applies to any touched path in its scope. |
-| Nested rules in a monorepo | Automatic | Codex checks directories along the touched path. Each rule matches relative to the directory containing its `.claude` folder. |
-| Rule filters in `paths:` | Supported | Use a single glob, an inline list or a block list. Patterns support `*`, `**`, `?` and `{a,b}`. |
-| Personal or shared rules | Opt-in | Add `~/.claude/rules` or other directories to [the extra rules setting](#personal-and-shared-rules). |
-| Project and personal skills | Automatic discovery | Reads `.claude/skills/**/SKILL.md` in the project and your home directory. Load the body on demand with `claude:NAME`. |
-| Markdown commands and slash commands | Partial | Reads `.claude/commands/**/*.md`. Use `claude:team/plan` for `team/plan.md`. The plugin does not register `/team/plan` in Codex. |
-| Command arguments | Partial | Replaces each literal `$ARGUMENTS` with the supplied text, or appends the text if the placeholder is absent. Positional variables such as `$1` stay literal. |
-| Skill and command front matter | Selected fields | At session start and on catalog refresh, the plugin injects the resolved name, `description` and `argument-hint` into Codex’s context. It strips the entire YAML header when loading the body. [See an example](#use-a-skill-or-command). |
-| Project overrides | Automatic | For a skill or command name, the closest project definition wins over the personal one. Matching rules accumulate. |
-| Changes during a session | Automatic for skills and commands | Each prompt checks for catalog changes. Loading an item reads its latest body. Already loaded rules stay in context until reset. |
-| `CLAUDE.md` and `CLAUDE.local.md` | External | Keep your existing Codex instruction-file configuration. This plugin does not read those files. |
-| Claude hooks, agents, model selection and permissions | Unsupported | The plugin does not import Claude settings, launch agents or grant tool permissions. |
-| Embedded shell commands | Never executed by the plugin | Shell syntax stays in the Markdown as text. Review instructions before letting an agent act on them. |
+**Project** means files in the repository you’re working on. **Personal** means files in your home directory, such as `~/.claude/skills/`. The table describes what this plugin imports into Codex.
+
+| Claude Code feature | Project | Personal | What Codex receives |
+| --- | :---: | :---: | --- |
+| [Rules](#how-rules-work) · `.claude/rules/**/*.md` | ✅ | [Opt-in](#personal-and-shared-rules) | The rule body on the first matching tool call. |
+| Rule filters · `paths` | ✅ | Opt-in | Only matching instructions. The plugin checks filename patterns before loading each rule. |
+| [Skills](#use-a-skill-or-command) · `.claude/skills/**/SKILL.md` | ✅ | ✅ | A catalog entry at session start. The instructions load on demand. |
+| [Commands](#use-a-skill-or-command) · `.claude/commands/**/*.md` | ✅ | ✅ | A catalog entry at session start and instructions on demand. Use `claude:NAME` in place of `/NAME`. |
+| [Skill and command front matter](#what-codex-sees) | Partial | Partial | The resolved name, `description` and `argument-hint`. The raw YAML stays out of context. |
+| Arguments | Partial | Partial | The plugin substitutes `$ARGUMENTS`. Positional variables such as `$1` stay literal. |
+| `CLAUDE.md` and `CLAUDE.local.md` | — | — | Use your existing Codex instruction-file configuration. |
+| Claude agents, hooks and MCP server settings | — | — | The plugin does not import these definitions. |
+| Model selection and tool permissions | — | — | Codex keeps its own model and approval settings. |
+
+✅ Supported by default · **Opt-in** Requires configuration · **Partial** Selected features only · **—** Unsupported
+
+> **Before enabling the plugin**, review the Claude files in projects you work on. Their descriptions and instructions can reach the model. The plugin treats embedded shell commands as text, but an agent could still act on those instructions. See the [security review](SECURITY.md).
 
 ## Quick start
 
-You need Git, Nix with flakes enabled, and a Codex CLI with plugin and hook support. The integration test uses Codex CLI 0.177.4. Older versions may lack [tool hook context support](https://github.com/openai/codex/pull/20692).
+The plugin has two parts. A **local executable** reads your Claude files. The **Codex plugin** tells Codex when to call it. Both are required for the setup below.
 
-### 1. Build the binary
+These shell commands are for macOS or Linux. You’ll need Git, Nix with flakes enabled, network access for the build checks, and a Codex CLI with plugin and hook support. Tested with Codex CLI 0.177.4.
 
-If you already have this checkout, start in its root and skip the first two commands.
+### 1. Build the executable
+
+Run these commands in a terminal. If you already cloned this repository, start in its root and skip the first two lines.
 
 ```sh
 git clone https://github.com/bentefay/codex-claude-context.git
@@ -39,26 +46,49 @@ export PATH="$PWD/target/release:$PATH"
 codex-claude-context --self-test
 ```
 
-The export lasts for this shell. For other sessions, put the verified binary on a trusted `PATH` inherited by Codex.
+You should see `codex-claude-context self-test passed`. The `export` makes the executable available in this terminal until you close it. For future sessions, add the absolute path to `target/release` to the `PATH` used by Codex, or place the executable in a trusted directory already on that path.
 
-### 2. Enable the plugin
+### 2. Register the plugin with Codex
 
-Run these commands from the same checkout. They update the selected Codex profile. Review the hooks in `/hooks` when prompted.
+Stay in the plugin checkout. The first command registers this directory as a local plugin source. The second enables the plugin in the current Codex profile.
 
 ```sh
 codex plugin marketplace add "$PWD"
 codex plugin add codex-claude-context@claude-context
 ```
 
-**Using Orca?** Check that the shell installing the plugin uses the same `CODEX_HOME` as the Orca session and that Orca can find the binary on its `PATH`. Personal Claude files always come from your home directory. Worktrees can share a Codex profile without sharing their project catalogs.
+Keep the checkout in place while using it as your local source. If you already configured these hooks manually, [remove the duplicate registrations](#migration-and-manual-hooks).
 
-### 3. Check your project
+### 3. Try it in your own project
 
-From the project where you use Claude Code, run `codex-claude-context list` to see the available skills and commands. Then start a new Codex session there. Start at the project root if you want its rules to apply.
+In the **same terminal**, change to the root of a project that contains a `.claude/` directory. Replace the example path below with your project’s path.
+
+```sh
+cd /path/to/your/project
+codex-claude-context list
+codex
+```
+
+Review the plugin’s hooks in Codex using `/hooks` when prompted. Pick a name from the list and type `claude:NAME` as a normal Codex prompt. If your project only has rules, an empty list is expected. [Check which rules match a file](#how-rules-work) instead.
+
+**Using Orca?** Orca may launch Codex with a different profile directory (`CODEX_HOME`) or executable search path (`PATH`) from your terminal. Register the plugin in the profile Orca uses and make sure Orca can find the executable. Personal Claude files still come from your home directory.
 
 ## Use a skill or command
 
-Suppose your project has `.claude/commands/team/plan.md` with this content.
+Here are two examples of how filenames translate into prompts. Type the prompts in **Codex**, with `claude:` at the very start of your message.
+
+| Existing file | Example Codex prompt |
+| --- | --- |
+| `.claude/skills/review/SKILL.md` | `claude:review src/app.ts` |
+| `.claude/commands/team/plan.md` | `claude:team/plan adding a cache` |
+
+The default name comes from the skill directory or the command path without `.md`. A `name` in the file’s header overrides that default. Use `codex-claude-context list` in a terminal to see the exact names.
+
+### What Codex sees
+
+For both skills and commands, the plugin separates **front matter** (the YAML header between the two `---` lines) from the **body** (the instructions below it).
+
+Suppose `.claude/commands/team/plan.md` contains this Markdown.
 
 ```md
 ---
@@ -68,39 +98,34 @@ argument-hint: <change>
 Propose a plan for $ARGUMENTS. Include one regression test.
 ```
 
-The same two stages apply to **both skills and commands**. Here’s what Codex receives for this file.
+**At session start**, the plugin adds this line to the catalog that Codex receives.
 
-| When | Text added to Codex’s context |
-| --- | --- |
-| At session start or when the catalog changes | `project commands team/plan <change> Plan a change and identify tests` |
-| When you start a prompt with `claude:team/plan adding a cache` | `Propose a plan for adding a cache. Include one regression test.` |
+```text
+project commands team/plan <change> Plan a change and identify tests
+```
 
-The catalog line includes the scope, item type, resolved name, argument hint and description. Here the name comes from the file path. The plugin folds indented descriptions onto one line and limits descriptions to 140 characters and hints to 64. It never injects the raw YAML block. Other fields such as `allowed-tools` and `model` are ignored.
+The line gives the scope, item type, name, argument hint and description. Codex can see what the command is for before it reads the instructions. The plugin ignores other header fields such as `model` and `allowed-tools`.
 
-Skills use the same syntax. For example, `.claude/skills/review/SKILL.md` becomes `claude:review` unless its front matter specifies a different `name`.
+**When you send** `claude:team/plan adding a cache`, the plugin sends these instructions alongside your prompt.
 
-The Codex skill menu has two entries for this plugin. Choose `codex-claude-context:load` to read an item by name or `codex-claude-context:reload` to refresh the full list. Individual project items stay in the session catalog so their names and paths do not appear in other worktrees’ menus.
+```text
+Propose a plan for adding a cache. Include one regression test.
+```
 
-### How names are resolved
+Each literal `$ARGUMENTS` becomes the text after the name. If the body has no placeholder, the plugin appends the arguments at the end. It strips the YAML header in either case.
 
-1. The plugin searches the current directory and its ancestors up to the nearest Git root, including a worktree’s `.git` file. Outside Git, it searches only the current directory before checking your home directory.
-2. Within each scope, it scans skills before commands, in sorted path order. The first definition of a name wins.
-3. A front matter `name` overrides the default name. Otherwise the plugin uses the relative skill directory or command path without `.md`, with forward slashes for nested items.
+### Discovery and refresh
 
-The session catalog is limited to about 4.8 KB. An explicit prompt request includes up to 12,000 characters of the item body. Use the CLI to inspect longer entries or find an item omitted from the short catalog.
+- **Where it looks.** The plugin searches from the session’s starting directory up to the nearest Git root, then checks your home directory. Outside Git it checks only the starting directory and home. It searches recursively within each `.claude/skills/` and `.claude/commands/` directory.
+- **Which definition wins.** The closest directory wins for each name. Within the same directory, skills take precedence over commands, then sorted file paths break ties. Run `codex-claude-context list --json` to see the selected paths.
+- **When changes appear.** Each prompt checks for new, changed or removed catalog entries. Loading an item reads its current body from disk. The plugin cannot retract text already sent to the model.
+- **What appears in the Codex skill menu.** The plugin adds `codex-claude-context:load` to read an item by name and `codex-claude-context:reload` to refresh the full list. Imported names stay in the session catalog so projects sharing a Codex profile do not see each other’s entries in the menu.
 
-### Inspect without changing session state
-
-| Run in your project | Result |
-| --- | --- |
-| `codex-claude-context list` | Show all discovered names, scopes, argument hints and descriptions. |
-| `codex-claude-context list --json` | Include source paths so you can check which definition won. |
-| `codex-claude-context show team/plan 'adding a cache'` | Preview the full body with arguments substituted. Quote arguments for your shell. |
-| `codex-claude-context rules src/app.ts docs/guide.md` | List rules matching either path, regardless of what the session has already loaded. |
+The short catalog holds about 4.8 KB. The plugin folds indented descriptions onto one line and limits descriptions to 140 characters and hints to 64. A `claude:NAME` prompt includes up to 12,000 characters of the body. Use the [inspection commands](#inspect-files-from-a-terminal) for the full list or a longer body.
 
 ## How rules work
 
-A rule in `apps/journal/.claude/rules/frontend.md` might contain the following Markdown.
+A rule is a Markdown file containing instructions for Codex. Its optional `paths` header selects the files it applies to. For example, a project could have this rule in `apps/journal/.claude/rules/frontend.md`.
 
 ```md
 ---
@@ -112,26 +137,27 @@ paths:
 Keep component styles in the matching stylesheet.
 ```
 
-When Codex edits `apps/journal/src/App.svelte`, the plugin sends the rule body to the model and shows you the loaded rule’s path. Editing `apps/portfolio/src/App.svelte` does not load the journal rule.
+The patterns are relative to `apps/journal/`, the directory containing `.claude/`. From the repository root, check the rule against a file without starting Codex.
 
-Rule discovery starts at the hook’s working directory and follows the touched path **down** into nested scopes. Unlike skill discovery, it never searches parents. It skips unrelated subtrees, symlinked project rule directories and symlinked rule files.
+```sh
+codex-claude-context rules apps/journal/src/App.svelte
+```
+
+The output should include the path to `frontend.md`. The first time a supported tool touches a matching file such as `App.svelte`, Codex receives the instruction and shows you the loaded rule’s path. A sibling file such as `apps/portfolio/src/App.svelte` does not match this rule.
+
+- **Search direction matters.** Rule discovery starts where you launched Codex and follows the touched path down into nested directories. It never searches parents. Start at the repository root to include root rules.
+- **Matching rules accumulate.** A rule without `paths` applies to any touched file in its directory tree. For filters, use one pattern, an inline list or a block list. Supported patterns include `*`, `**`, `?` and `{a,b}`.
+- **Each rule loads once per session.** Resuming keeps the loaded set. Starting fresh, clearing the session, compacting context or ending the session resets it. Codex shows invalid rule warnings once per session. Hook errors do not block tools.
 
 ### Personal and shared rules
 
-Set `CODEX_CLAUDE_CONTEXT_EXTRA_DIRS` in the environment that launches Codex. For example, on macOS or Linux you can include your personal rules for one session.
+Personal skills and commands are discovered automatically. To include personal **rules**, launch Codex with the extra rules directory set explicitly.
 
 ```sh
 CODEX_CLAUDE_CONTEXT_EXTRA_DIRS="$HOME/.claude/rules" codex
 ```
 
-Separate multiple directories with `:` on macOS/Linux or `;` on Windows. Relative entries resolve against the hook’s working directory. External rules match relative to that directory. A project’s own `.claude/rules` directory keeps its project scope even when listed explicitly. The plugin deduplicates repeated paths and allows explicitly configured shared directory symlinks.
-
-### Session behavior and limits
-
-- Rules load once per session. Resuming preserves the loaded set. A fresh start, clearing the session, compaction or session end resets it.
-- Each body has a 6,000-character budget including any truncation notice. Each batch has a 12,000-character budget. A deferred rule remains eligible on the next matching call. The plugin preserves code examples and neutralizes literal `</rule>` closers.
-- Invalid rules produce a warning once per session. Hook errors go to stderr and do not block tools. Review the [security limits](SECURITY.md) before enabling hooks in a project you do not trust.
-- State defaults to `~/.cache/codex-claude-context/` and respects `XDG_CACHE_HOME`. To override it, set `CODEX_CLAUDE_CONTEXT_CACHE` to a dedicated, private, absolute directory. Reset events sweep state idle for seven days. A lock becomes stale after 60 seconds.
+Separate multiple directories with `:` on macOS/Linux or `;` on Windows. External rules match relative to the session’s working directory. An explicitly listed project rules directory keeps its original scope. The plugin skips symlinked project rule directories and rule files, but allows explicitly configured shared directory symlinks.
 
 <details>
 <summary>Which tool calls trigger rules?</summary>
@@ -143,6 +169,35 @@ Bash detection recognizes common readers such as `cat`, `nl`, `less`, `more`, `s
 Direct `git diff`, `git show`, `git log` and `git blame` need a literal `--` before pathspecs. For `find`, supply explicit roots before the first predicate or operator. Directory operands expand to at most 200 files each, skipping `.git`, `node_modules`, `dist` and unreadable directories.
 
 </details>
+
+<details>
+<summary>Rule size limits and session storage</summary>
+
+Each rule body has a 6,000-character budget including any truncation notice. Each batch has a 12,000-character budget. A deferred rule remains eligible on the next matching call. The plugin preserves code examples and neutralizes literal `</rule>` closers.
+
+State defaults to `~/.cache/codex-claude-context/` and respects `XDG_CACHE_HOME`. To override it, set `CODEX_CLAUDE_CONTEXT_CACHE` to a dedicated, private, absolute directory. Reset events sweep state idle for seven days. A lock becomes stale after 60 seconds.
+
+</details>
+
+## Inspect files from a terminal
+
+Run these read-only commands from your project. They do not change what the current Codex session has loaded.
+
+| Command | What it shows |
+| --- | --- |
+| `codex-claude-context list` | All discovered skills and commands, including items omitted from the short catalog. |
+| `codex-claude-context list --json` | The same entries with their source paths. |
+| `codex-claude-context show team/plan 'adding a cache'` | The full command body with arguments substituted. Quote arguments for your shell. |
+| `codex-claude-context rules src/app.ts docs/guide.md` | Paths to rules matching either file, including rules already loaded. |
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| The self-test passes but Codex loads nothing. | Check `/hooks` in Codex. Confirm the plugin is enabled in the right profile and that the launching environment can find `codex-claude-context` on `PATH`. |
+| A skill or command is missing. | Run `codex-claude-context list --json` from the session’s starting directory. Check for a different `name`, a closer definition with the same name, or a skipped file reported on stderr. |
+| A command works in Claude Code as `/plan` but fails in Codex. | Use `claude:plan` at the start of a normal message. Nested names include their directory, for example `claude:team/plan`. |
+| A rule matches in the CLI but does not appear again. | Check whether it already loaded this session. For a first match, check the tool name, launch directory and [tool detection limits](#how-rules-work). |
 
 ## Migration and manual hooks
 
