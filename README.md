@@ -15,7 +15,7 @@ Use your existing Claude Code rules, skills and commands in Codex. Install the p
 | Project and personal skills | Automatic discovery | Reads `.claude/skills/**/SKILL.md` in the project and your home directory. Load the body on demand with `claude:NAME`. |
 | Markdown commands and slash commands | Partial | Reads `.claude/commands/**/*.md`. Use `claude:team/plan` for `team/plan.md`. The plugin does not register `/team/plan` in Codex. |
 | Command arguments | Partial | Replaces each literal `$ARGUMENTS` with the supplied text, or appends the text if the placeholder is absent. Positional variables such as `$1` stay literal. |
-| Skill and command front matter | Partial | Reads `name`, `description` and `argument-hint`, including indented descriptions. Complex YAML is unsupported. |
+| Skill and command front matter | Selected fields | At session start and on catalog refresh, the plugin injects the resolved name, `description` and `argument-hint` into Codex’s context. It strips the entire YAML header when loading the body. [See an example](#use-a-skill-or-command). |
 | Project overrides | Automatic | For a skill or command name, the closest project definition wins over the personal one. Matching rules accumulate. |
 | Changes during a session | Automatic for skills and commands | Each prompt checks for catalog changes. Loading an item reads its latest body. Already loaded rules stay in context until reset. |
 | `CLAUDE.md` and `CLAUDE.local.md` | External | Keep your existing Codex instruction-file configuration. This plugin does not read those files. |
@@ -68,17 +68,14 @@ argument-hint: <change>
 Propose a plan for $ARGUMENTS. Include one regression test.
 ```
 
-Send this as a normal Codex prompt, starting at the first character.
+The same two stages apply to **both skills and commands**. Here’s what Codex receives for this file.
 
-```text
-claude:team/plan adding a cache
-```
+| When | Text added to Codex’s context |
+| --- | --- |
+| At session start or when the catalog changes | `project commands team/plan <change> Plan a change and identify tests` |
+| When you start a prompt with `claude:team/plan adding a cache` | `Propose a plan for adding a cache. Include one regression test.` |
 
-Codex receives the following instructions alongside your prompt.
-
-```text
-Propose a plan for adding a cache. Include one regression test.
-```
+The catalog line includes the scope, item type, resolved name, argument hint and description. Here the name comes from the file path. The plugin folds indented descriptions onto one line and limits descriptions to 140 characters and hints to 64. It never injects the raw YAML block. Other fields such as `allowed-tools` and `model` are ignored.
 
 Skills use the same syntax. For example, `.claude/skills/review/SKILL.md` becomes `claude:review` unless its front matter specifies a different `name`.
 
