@@ -10,28 +10,40 @@ permissions:
   contents: read
 
 jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - run: cli/bin/run audit
+
   build:
+    needs: policy
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            archive: codex-path-rules-x86_64-unknown-linux-gnu.tar.gz
+            archive: codex-claude-context-x86_64-unknown-linux-gnu.tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            archive: codex-path-rules-x86_64-apple-darwin.tar.gz
+            archive: codex-claude-context-x86_64-apple-darwin.tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
-            archive: codex-path-rules-aarch64-apple-darwin.tar.gz
+            archive: codex-claude-context-aarch64-apple-darwin.tar.gz
           - os: windows-2025
             target: x86_64-pc-windows-msvc
-            archive: codex-path-rules-x86_64-pc-windows-msvc.zip
+            archive: codex-claude-context-x86_64-pc-windows-msvc.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.1 --profile minimal
+        run: rustup toolchain install 1.100.0 --profile minimal
       - name: Test
         run: cargo test --all-targets --all-features --locked
       - name: Build release binary
@@ -39,15 +51,16 @@ jobs:
       - name: Archive release binary
         if: runner.os != 'Windows'
         run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$(target/release/codex-claude-context --version)" = "codex-claude-context ${GITHUB_REF_NAME#v}"; fi
           mkdir dist package
-          cp target/release/codex-path-rules LICENSE THIRD_PARTY_LICENSES package/
-          tar -czf "dist/${{ matrix.archive }}" -C package codex-path-rules LICENSE THIRD_PARTY_LICENSES
+          cp target/release/codex-claude-context target/release/codex-path-rules LICENSE THIRD_PARTY_LICENSES package/
+          tar -czf "dist/${{ matrix.archive }}" -C package codex-claude-context codex-path-rules LICENSE THIRD_PARTY_LICENSES
       - name: Archive release binary
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist, package
-          Copy-Item target/release/codex-path-rules.exe, LICENSE, THIRD_PARTY_LICENSES package
+          Copy-Item target/release/codex-claude-context.exe, target/release/codex-path-rules.exe, LICENSE, THIRD_PARTY_LICENSES package
           Compress-Archive package/* "dist/${{ matrix.archive }}"
       - name: Verify archived binary
         if: runner.os != 'Windows'
@@ -56,9 +69,9 @@ jobs:
           tar -xzf "dist/${{ matrix.archive }}" -C extracted
           test -f extracted/LICENSE
           test -f extracted/THIRD_PARTY_LICENSES
-          extracted/codex-path-rules --self-test
+          extracted/codex-claude-context --self-test
           version="$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].version')"
-          test "$(extracted/codex-path-rules --version)" = "codex-path-rules ${version}"
+          test "$(extracted/codex-claude-context --version)" = "codex-claude-context ${version}"
       - name: Verify archived binary
         if: runner.os == 'Windows'
         shell: pwsh
@@ -66,12 +79,12 @@ jobs:
           Expand-Archive "dist/${{ matrix.archive }}" extracted
           if (-not (Test-Path extracted/LICENSE)) { exit 1 }
           if (-not (Test-Path extracted/THIRD_PARTY_LICENSES)) { exit 1 }
-          & extracted/codex-path-rules.exe --self-test
+          & extracted/codex-claude-context.exe --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = & extracted/codex-path-rules.exe --version
+          $version = & extracted/codex-claude-context.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
-          if ($version -ne "codex-path-rules $($metadata.packages[0].version)") { exit 1 }
+          if ($version -ne "codex-claude-context $($metadata.packages[0].version)") { exit 1 }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
@@ -89,7 +102,7 @@ jobs:
           merge-multiple: true
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum codex-path-rules-* > SHA256SUMS
+        run: sha256sum codex-claude-context-* > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets
@@ -97,7 +110,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: checksums
     runs-on: ubuntu-24.04
     permissions:
@@ -111,13 +124,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir verified
-          tar -xzf dist/codex-path-rules-x86_64-unknown-linux-gnu.tar.gz -C verified
-          test "$(verified/codex-path-rules --version)" = "codex-path-rules ${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          (cd dist && sha256sum --check SHA256SUMS)
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --draft \
             --verify-tag \
-            --title "codex-path-rules ${GITHUB_REF_NAME}" \
+            --title "codex-claude-context ${GITHUB_REF_NAME}" \
             --notes "Prebuilt archives are covered by SHA256SUMS. Binaries are not signed or notarized."
           gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false

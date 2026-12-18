@@ -1,10 +1,10 @@
-# codex-path-rules
+# codex-claude-context
 
 A Codex CLI hook (Rust binary) that injects `.claude/rules/*.md` bodies as `additionalContext` on `PreToolUse`, only when the tool call touches a path matching a rule's `paths:` globs, at most once per session. Project rules are discovered at `cwd` and in nested `.claude/rules` directories along touched paths; shared external rule directories remain explicit. Successful injections and invalid rules are reported through the human-facing `systemMessage`. It targets Codex's Claude-style hook schema (snake_case payload on stdin, `hookSpecificOutput` JSON on stdout).
 
 ## Commands
 
-Toolchain is pinned to 1.97.1 (`rust-toolchain.toml`, `.mise.toml`); CI runs exactly these four gates:
+Toolchain is pinned to 1.100.0 (`rust-toolchain.toml`, `.mise.toml`). Use `cli/bin/run check` for dependency policy, ShellCheck and the following four CI gates.
 
 ```sh
 cargo fmt --check
@@ -17,7 +17,9 @@ Single test: `cargo test render_defers` (name substring). Unit tests are colocat
 
 ## Architecture
 
-Library (`src/lib.rs`, one module per concern) + thin CLI (`src/main.rs`). Public API is only `run` and `run_self_test`; everything else is `pub(crate)`.
+`catalog` discovers metadata in place on SessionStart and UserPromptSubmit. Keep project entries out of shared native skill folders. Use `cli/bin/run e2e` for disposable Codex checks.
+
+Library (`src/lib.rs`, one module per concern) + thin CLI (`src/main.rs`). Public entry points are `run`, `inspect` and `run_self_test`; everything else is `pub(crate)`.
 
 `PreToolUse` flow through `hook::run_hook_with_cache` (the orchestrator, and the entry point tests use to simulate whole sessions against a temp `cache_root`):
 

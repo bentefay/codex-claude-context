@@ -1,7 +1,7 @@
-//! Path-scoped rule injection hook for the Codex CLI.
+//! Claude skills, commands and path-scoped rules for the Codex CLI.
 //!
-//! Codex invokes the `codex-path-rules` binary for `PreToolUse`,
-//! `SessionStart`, `SessionEnd`, and `PostCompact` events (wired in
+//! Codex invokes the `codex-claude-context` binary for `PreToolUse`,
+//! `SessionStart`, `UserPromptSubmit`, `SessionEnd`, and `PostCompact` events (wired in
 //! `.codex/config.toml`). The hook payload arrives as JSON on stdin. For
 //! `PreToolUse` the hook inspects the paths a tool is about to touch; whenever
 //! a touched path matches a rule under `cwd/.claude/rules` or a nested project
@@ -20,6 +20,7 @@
 //!
 //! # Module map
 //!
+//! - `catalog` — metadata discovery and lazy item loading.
 //! - `hook` — event dispatch and orchestration.
 //! - `payload` — typed access to the JSON hook payload.
 //! - `rules` — rule discovery, front matter parsing, and path matching.
@@ -31,6 +32,7 @@
 //! - `pathutil` — small path string helpers.
 //! - `selftest` — the end-to-end `--self-test` scenario.
 
+mod catalog;
 mod glob;
 mod hook;
 mod pathutil;
@@ -69,4 +71,36 @@ pub fn run(input_text: &str) -> HookResult<Option<String>> {
                 .map_err(|error| format!("failed to render hook output: {error}"))
         })
         .transpose()
+}
+
+/// Read-only commands, evaluated against the invocation directory.
+pub fn inspect(args: &[String]) -> HookResult<String> {
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    match args {
+        [action, paths @ ..] if action == "rules" && !paths.is_empty() => {
+            let scan = rules::scan_rules(&cwd, paths);
+            for diagnostic in scan.diagnostics {
+                eprintln!("{}: {}", diagnostic.key, diagnostic.reason)
+            }
+            Ok(scan
+                .rules
+                .into_iter()
+                .filter(|rule| {
+                    paths
+                        .iter()
+                        .any(|path| rules::rule_matches(rule, path, &cwd))
+                })
+                .map(|rule| rule.key)
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        [action] if action == "list" => Ok(catalog::Catalog::discover(&cwd).list(false)),
+        [action, flag] if action == "list" && flag == "--json" => {
+            Ok(catalog::Catalog::discover(&cwd).list(true))
+        }
+        [action, name, rest @ ..] if action == "show" => {
+            catalog::Catalog::discover(&cwd).show(name, &rest.join(" "))
+        }
+        _ => Err("expected list [--json], show NAME [ARGS...] or rules PATH...".into()),
+    }
 }

@@ -1,0 +1,7 @@
+{
+  "name": "codex-claude-context",
+  "version": "0.5.0",
+  "description": "Discover Claude skills and commands and load matching path rules. Requires codex-claude-context on PATH.",
+  "license": "MIT",
+  "skills": "./skills/"
+}

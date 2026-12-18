@@ -100,7 +100,8 @@ struct ParsedRule {
 /// traversed by touched paths. Rules with empty bodies are skipped, and absent
 /// directories yield an empty list.
 pub(crate) fn scan_rules(cwd: &Path, trigger_paths: &[String]) -> RuleScan {
-    let extra_dirs = env::var_os("CODEX_PATH_RULES_EXTRA_DIRS");
+    let extra_dirs = env::var_os("CODEX_CLAUDE_CONTEXT_EXTRA_DIRS")
+        .or_else(|| env::var_os("CODEX_PATH_RULES_EXTRA_DIRS"));
     scan_rules_with_extra_dirs(cwd, trigger_paths, extra_dirs.as_deref())
 }
 
@@ -120,7 +121,7 @@ fn scan_rules_with_extra_dirs(
     let mut seen = HashSet::new();
 
     for scope_root in project_rule_scopes(&cwd, trigger_paths) {
-        scan_rule_source(RuleSource::project(scope_root), &mut seen, &mut scan);
+        scan_rule_source(&cwd, RuleSource::project(scope_root), &mut seen, &mut scan);
     }
 
     if let Some(extra_dirs) = extra_dirs {
@@ -138,7 +139,7 @@ fn scan_rules_with_extra_dirs(
                 || RuleSource::shared(rules_dir, cwd.clone()),
                 RuleSource::project,
             );
-            scan_rule_source(source, &mut seen, &mut scan);
+            scan_rule_source(&cwd, source, &mut seen, &mut scan);
         }
     }
 
@@ -153,6 +154,9 @@ fn project_rule_scopes(cwd: &Path, trigger_paths: &[String]) -> Vec<PathBuf> {
     for trigger_path in trigger_paths {
         let absolute_path = resolve_path(cwd, trigger_path);
         if !absolute_path.starts_with(cwd) {
+            continue;
+        }
+        if absolute_path.as_os_str().len() > 4096 || absolute_path.components().count() > 128 {
             continue;
         }
         let start = if absolute_path.is_dir() {
@@ -202,8 +206,21 @@ fn project_scope_from_relative_rules_dir(cwd: &Path, rules_dir: &Path) -> Option
     ))
 }
 
-fn scan_rule_source(source: RuleSource, seen: &mut HashSet<String>, scan: &mut RuleScan) {
+fn scan_rule_source(
+    cwd: &Path,
+    source: RuleSource,
+    seen: &mut HashSet<String>,
+    scan: &mut RuleScan,
+) {
     let rules_dir = source.rules_dir();
+    if matches!(source, RuleSource::Project { .. })
+        && rules_dir
+            .ancestors()
+            .take_while(|p| *p != cwd)
+            .any(|p| p.is_symlink())
+    {
+        return;
+    }
     let metadata = match source.metadata(&rules_dir) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -242,10 +259,13 @@ fn scan_rules_dir(
     seen: &mut HashSet<String>,
     scan: &mut RuleScan,
 ) -> HookResult<()> {
-    let mut files = find_markdown_files(rules_dir)?;
+    let mut files = find_markdown_files(rules_dir, &mut 8192)?;
     files.sort();
 
     for absolute_path in files {
+        if seen.len() >= 4096 {
+            return Err("rule count limit exceeded".into());
+        }
         let canonical_path = fs::canonicalize(&absolute_path).map_err(|error| {
             format!(
                 "failed to canonicalize rule {}: {error}",
@@ -256,12 +276,16 @@ fn scan_rules_dir(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let markdown = fs::read_to_string(&absolute_path).map_err(|error| {
-            format!(
-                "failed to read rule {}: {error}",
-                path_to_string(&absolute_path)
-            )
-        })?;
+        let markdown = match crate::pathutil::read_regular(&absolute_path, 1024 * 1024) {
+            Ok(text) => text,
+            Err(error) => {
+                scan.diagnostics.push(RuleDiagnostic {
+                    key,
+                    reason: format!("failed to read rule: {error}"),
+                });
+                continue;
+            }
+        };
         let parsed = match parse_rule_markdown(&markdown) {
             Ok(parsed) => parsed,
             Err(reason) => {
@@ -276,6 +300,16 @@ fn scan_rules_dir(
             continue;
         }
 
+        if scan
+            .rules
+            .iter()
+            .map(|rule| rule.content.len())
+            .sum::<usize>()
+            + parsed.content.len()
+            > 16 * 1024 * 1024
+        {
+            return Err("combined rule body limit exceeded".into());
+        }
         scan.rules.push(Rule {
             key,
             paths: parsed.paths,
@@ -295,12 +329,18 @@ fn scan_rules_dir(
 /// # Errors
 ///
 /// Returns an error if a directory or one of its entries cannot be read.
-fn find_markdown_files(dir: &Path) -> HookResult<Vec<PathBuf>> {
+fn find_markdown_files(dir: &Path, left: &mut usize) -> HookResult<Vec<PathBuf>> {
+    if dir.components().count() > 128 {
+        return Err("rule directory too deep".into());
+    }
     let mut found = Vec::new();
     let entries = fs::read_dir(dir)
         .map_err(|error| format!("failed to read directory {}: {error}", path_to_string(dir)))?;
 
     for entry in entries {
+        *left = left
+            .checked_sub(1)
+            .ok_or("rule directory entry limit exceeded")?;
         let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
         let file_type = entry.file_type().map_err(|error| {
             format!(
@@ -315,7 +355,7 @@ fn find_markdown_files(dir: &Path) -> HookResult<Vec<PathBuf>> {
         }
 
         if file_type.is_dir() {
-            found.extend(find_markdown_files(&path)?);
+            found.extend(find_markdown_files(&path, left)?);
         } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "md")
         {
             found.push(path);
@@ -422,6 +462,13 @@ fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, &'static str> {
 
         if paths.is_empty() {
             return Err("`paths:` must contain at least one glob");
+        }
+        if paths.len() > 256
+            || paths
+                .iter()
+                .any(|pattern| crate::glob::expand_braces(pattern).is_none())
+        {
+            return Err("paths exceed glob complexity limits");
         }
         return Ok(Some(paths));
     }

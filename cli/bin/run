@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+case "${1:-}" in
+  doctor|setup|audit|build|check|test|format|e2e) ;;
+  *) echo "Usage: cli/bin/run doctor|setup|audit|build|check|test|format|e2e"; exit 2 ;;
+esac
+if [[ ${CONTEXT_DEVENV:-} != 1 ]]; then
+  exec scripts/devenv shell -- "$PWD/cli/bin/run" "$@"
+fi
+export SAFE_CHAIN_MINIMUM_PACKAGE_AGE_HOURS=48 npm_config_ignore_scripts=true
+[[ $(cargo --version) == "cargo 1.100.0 "* ]] || { echo 'Expected Cargo 1.100.0' >&2; exit 1; }
+safe-chain --version
+cargo --version
+cargo audit --version
+case "$1" in
+  doctor) exit 0 ;;
+  format) exec cargo fmt ;;
+esac
+python3 scripts/dependency-age.py
+cargo audit
+protected_cargo() {
+  cargo --config 'registry.global-min-publish-age="2 days"' --config 'resolver.incompatible-publish-age="deny"' "$@" --locked
+}
+protected_cargo metadata --format-version 1 --all-features | python3 scripts/build-policy.py
+case "$1" in
+  audit) exit 0 ;;
+  setup) protected_cargo fetch ;;
+  build) protected_cargo build --release ;;
+  test) protected_cargo test --all-targets --all-features ;;
+  e2e) protected_cargo build; python3 scripts/codex-smoke.py ;;
+  check)
+    python3 scripts/test-policy.py
+    shellcheck cli/bin/run scripts/devenv
+    cargo fmt --check
+    cargo clippy --all-targets --all-features --locked -- -D warnings
+    protected_cargo test --all-targets --all-features
+    cargo run --locked -- --self-test
+    ;;
+esac

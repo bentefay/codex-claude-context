@@ -73,13 +73,15 @@ fn extract_patch_paths(command: &str) -> Vec<String> {
 /// `cd` before `;` or `&&` updates the working directory for later segments.
 /// A `bash -c` / `sh -c` wrapper is unwrapped and its script is re-parsed.
 fn extract_bash_paths(command: &str, cwd: &Path) -> Vec<String> {
-    let tokens = tokenize_shell(command);
+    let mut tokens = tokenize_shell(command);
+    for _ in 0..16 {
+        let Some(inner) = unwrap_shell(&tokens) else {
+            break;
+        };
+        tokens = tokenize_shell(&inner);
+    }
     if tokens.is_empty() {
         return Vec::new();
-    }
-
-    if let Some(unwrapped) = unwrap_shell(&tokens) {
-        return extract_bash_paths(&unwrapped, cwd);
     }
 
     let mut paths = Vec::new();
@@ -214,7 +216,9 @@ fn extract_segment_paths(segment: &[String], cwd: &Path) -> Vec<String> {
     let command = tokens
         .first()
         .map_or_else(String::new, |token| basename(token));
-    let args = &tokens[1..];
+    let Some(args) = tokens.get(1..) else {
+        return Vec::new();
+    };
 
     if matches!(command.as_str(), "cat" | "nl" | "less" | "more") {
         return path_args(&positional_args(args, &[]), cwd);
@@ -371,7 +375,7 @@ fn path_args(args: &[String], cwd: &Path) -> Vec<String> {
 /// (bounded by [`find_files_limited`]); anything else yields just the argument.
 fn expand_path_arg(arg: &str, cwd: &Path) -> Vec<String> {
     let absolute = resolve_path(cwd, arg);
-    match fs::metadata(&absolute) {
+    match fs::symlink_metadata(&absolute) {
         Ok(metadata) if metadata.is_dir() => {
             let mut paths = vec![arg.to_owned()];
             paths.extend(
@@ -400,7 +404,7 @@ fn find_files_limited(dir: &Path, limit: usize) -> Vec<PathBuf> {
 /// Depth-first worker for [`find_files_limited`], stopping once `found` reaches
 /// `limit`.
 fn visit_files_limited(dir: &Path, limit: usize, found: &mut Vec<PathBuf>) {
-    if found.len() >= limit {
+    if found.len() >= limit || dir.components().count() > 128 {
         return;
     }
 

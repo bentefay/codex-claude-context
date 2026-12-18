@@ -85,6 +85,23 @@ pub(crate) fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Reject links and special files before a bounded UTF-8 read.
+pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<String> {
+    use std::io::{Error, Read};
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(Error::other("expected a regular file within size limit"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(Error::other("file exceeds size limit"));
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

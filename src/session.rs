@@ -32,6 +32,7 @@ pub(crate) const STALE_STATE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 6
 /// about.
 #[derive(Debug, Default)]
 pub(crate) struct HookState {
+    pub(crate) catalog: Option<String>,
     pub(crate) injected_rules: Vec<String>,
     pub(crate) warned_rules: Vec<String>,
 }
@@ -48,7 +49,7 @@ impl Drop for StateLock {
             && error.kind() != io::ErrorKind::NotFound
         {
             eprintln!(
-                "[path-rules] failed to remove cache state lock {}: {error}",
+                "[codex-claude-context] failed to remove cache state lock {}: {error}",
                 path_to_string(&self.path)
             );
         }
@@ -76,21 +77,26 @@ pub(crate) fn read_session_id(input: &Value, cwd: &Path) -> String {
             )
         });
 
-    sanitize_file_name(&id)
+    hash_text(&id)
 }
 
 /// Root directory of the session cache.
 ///
-/// Taken from `cache_root` (used by tests), else `CODEX_PATH_RULES_CACHE`,
+/// Taken from `cache_root` (used by tests), else the new or legacy cache override,
 /// else `XDG_CACHE_HOME`, else `~/.cache`.
 fn cache_root_dir(cache_root: Option<&Path>) -> PathBuf {
     cache_root
         .map(PathBuf::from)
-        .or_else(|| env::var_os("CODEX_PATH_RULES_CACHE").map(PathBuf::from))
         .or_else(|| {
-            env::var_os("XDG_CACHE_HOME").map(|value| PathBuf::from(value).join("codex-path-rules"))
+            env::var_os("CODEX_CLAUDE_CONTEXT_CACHE")
+                .or_else(|| env::var_os("CODEX_PATH_RULES_CACHE"))
+                .map(PathBuf::from)
         })
-        .unwrap_or_else(|| home_dir().join(".cache").join("codex-path-rules"))
+        .or_else(|| {
+            env::var_os("XDG_CACHE_HOME")
+                .map(|value| PathBuf::from(value).join("codex-claude-context"))
+        })
+        .unwrap_or_else(|| home_dir().join(".cache").join("codex-claude-context"))
 }
 
 /// Resolve the path of the per-session state file.
@@ -133,10 +139,27 @@ fn acquire_state_lock_with_stale_age(
     cache_root: Option<&Path>,
     stale_age: Duration,
 ) -> HookResult<StateLock> {
+    let root = cache_root_dir(cache_root);
+    if !root.is_absolute() || root.parent().is_none() {
+        return Err("expected a dedicated absolute cache directory".into());
+    }
     let path = state_lock_dir(cwd, session_id, cache_root);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create cache lock directory: {error}"))?;
+        for dir in [&root, parent] {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .recursive(true)
+                .create(dir)
+                .map_err(|e| format!("failed to create cache directory: {e}"))?;
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Err(format!("unsafe cache directory {}", dir.display()));
+            }
+        }
     }
 
     for _ in 0..STATE_LOCK_RETRIES {
@@ -177,7 +200,7 @@ fn remove_stale_lock(path: &Path, max_age: Duration) -> bool {
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
         Err(error) => {
             eprintln!(
-                "[path-rules] failed to remove stale cache lock {}: {error}",
+                "[codex-claude-context] failed to remove stale cache lock {}: {error}",
                 path_to_string(path)
             );
             false
@@ -188,7 +211,7 @@ fn remove_stale_lock(path: &Path, max_age: Duration) -> bool {
 /// True when `path`'s modification time is at least `max_age` in the past.
 /// Unreadable metadata counts as fresh — the safe direction for cleanup.
 fn is_older_than(path: &Path, max_age: Duration) -> bool {
-    fs::metadata(path)
+    fs::symlink_metadata(path)
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
@@ -210,7 +233,7 @@ pub(crate) fn read_state(
     cache_root: Option<&Path>,
 ) -> HookResult<HookState> {
     let file = cache_file(cwd, session_id, cache_root);
-    let text = match fs::read_to_string(&file) {
+    let text = match crate::pathutil::read_regular(&file, 4 * 1024 * 1024) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HookState::default()),
         Err(error) => {
@@ -232,6 +255,10 @@ pub(crate) fn read_state(
     let warned_rules = read_string_array(&parsed, "warnedRules");
 
     Ok(HookState {
+        catalog: parsed
+            .get("catalog")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         injected_rules,
         warned_rules,
     })
@@ -271,11 +298,16 @@ pub(crate) fn write_state(
     }
 
     let output = json!({
+        "catalog":state.catalog,
         "injectedRules": state.injected_rules,
         "warnedRules": state.warned_rules,
     });
     let temporary = file.with_extension(format!("json.tmp-{}", process::id()));
-    fs::write(&temporary, format!("{output}\n")).map_err(|error| {
+    {
+        use std::io::Write;
+        fs::File::create_new(&temporary).and_then(|mut handle| writeln!(handle, "{output}"))
+    }
+    .map_err(|error| {
         format!(
             "failed to write temporary cache state {}: {error}",
             path_to_string(&temporary)
@@ -324,7 +356,9 @@ pub(crate) fn sweep_stale_sessions(cache_root: Option<&Path>, max_age: Duration)
 
     for namespace in namespaces.flatten() {
         let directory = namespace.path();
-        if !directory.is_dir() {
+        if !namespace.file_type().is_ok_and(|t| t.is_dir())
+            || !is_hash(&namespace.file_name().to_string_lossy(), 16)
+        {
             continue;
         }
 
@@ -337,16 +371,28 @@ pub(crate) fn sweep_stale_sessions(cache_root: Option<&Path>, max_age: Duration)
                 continue;
             }
 
-            let removed = if path.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let removed = if kind.is_dir()
+                && name
+                    .strip_suffix(".json.lock")
+                    .is_some_and(|id| is_hash(id, 64))
+            {
+                fs::remove_dir(&path)
+            } else if kind.is_file() && name.strip_suffix(".json").is_some_and(|id| is_hash(id, 64))
+            {
                 fs::remove_file(&path)
+            } else {
+                continue;
             };
             if let Err(error) = removed
                 && error.kind() != io::ErrorKind::NotFound
             {
                 eprintln!(
-                    "[path-rules] failed to sweep stale cache entry {}: {error}",
+                    "[codex-claude-context] failed to sweep stale cache entry {}: {error}",
                     path_to_string(&path)
                 );
             }
@@ -357,9 +403,13 @@ pub(crate) fn sweep_stale_sessions(cache_root: Option<&Path>, max_age: Duration)
     }
 }
 
+fn is_hash(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Lowercase hex SHA-256 of `value`, used to derive collision-resistant cache
 /// path components.
-fn hash_text(value: &str) -> String {
+pub(crate) fn hash_text(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
     let mut output = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -368,23 +418,8 @@ fn hash_text(value: &str) -> String {
     output
 }
 
-/// Replace any character other than alphanumerics, `.`, `_`, or `-` with `_`, so
-/// a session identifier is safe to embed in a file name.
-fn sanitize_file_name(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 /// The user's home directory from Unix or Windows environment conventions.
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     resolve_home_dir(
         env::var_os("HOME"),
         env::var_os("USERPROFILE"),
@@ -471,6 +506,7 @@ mod tests {
     fn state_round_trips_through_write_then_read() {
         let root = create_temp_dir("path-rules-test").expect("temp dir");
         let written = HookState {
+            catalog: None,
             injected_rules: vec!["a".to_owned(), "b".to_owned()],
             warned_rules: vec!["invalid".to_owned()],
         };
@@ -554,9 +590,11 @@ mod tests {
     #[test]
     fn sweep_removes_stale_state_files_and_lock_dirs() {
         let root = create_temp_dir("path-rules-test").expect("temp dir");
-        let namespace = root.join("namespace");
-        fs::create_dir_all(namespace.join("old.json.lock")).expect("create stale lock");
-        fs::write(namespace.join("old.json"), "{}").expect("write stale state");
+        let namespace = root.join("a".repeat(16));
+        fs::create_dir_all(namespace.join(format!("{}.json.lock", "a".repeat(64))))
+            .expect("create stale lock");
+        fs::write(namespace.join(format!("{}.json", "a".repeat(64))), "{}")
+            .expect("write stale state");
 
         sweep_stale_sessions(Some(&root), Duration::ZERO);
 
@@ -571,14 +609,44 @@ mod tests {
     #[test]
     fn sweep_keeps_fresh_state_files() {
         let root = create_temp_dir("path-rules-test").expect("temp dir");
-        let namespace = root.join("namespace");
+        let namespace = root.join("a".repeat(16));
         fs::create_dir_all(&namespace).expect("create namespace");
-        fs::write(namespace.join("live.json"), "{}").expect("write live state");
+        fs::write(namespace.join(format!("{}.json", "b".repeat(64))), "{}")
+            .expect("write live state");
 
         sweep_stale_sessions(Some(&root), Duration::from_secs(3600));
 
-        let survived = namespace.join("live.json").exists();
+        let survived = namespace.join(format!("{}.json", "b".repeat(64))).exists();
         let _ = fs::remove_dir_all(&root);
         assert!(survived);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn sweep_never_follows_links_or_removes_unrelated_content() {
+        let root = crate::selftest::create_temp_dir("sweep").unwrap();
+        let cache = root.join("cache");
+        let namespace = cache.join("a".repeat(16));
+        fs::create_dir_all(&namespace).unwrap();
+        let external = root.join("external");
+        fs::create_dir(&external).unwrap();
+        let file = external.join(format!("{}.json", "a".repeat(64)));
+        fs::write(&file, "keep").unwrap();
+        symlink(&external, cache.join("b".repeat(16))).unwrap();
+        symlink(&file, namespace.join(format!("{}.json", "c".repeat(64)))).unwrap();
+        fs::write(namespace.join("keep.json"), "keep").unwrap();
+        fs::create_dir(namespace.join("keep")).unwrap();
+        sweep_stale_sessions(Some(&cache), Duration::ZERO);
+        assert!(file.exists());
+        assert_eq!(fs::read_dir(namespace).unwrap().count(), 3);
+        let cwd = Path::new("/repo");
+        symlink(&external, cache.join(&hash_text("/repo")[..16])).unwrap();
+        assert!(acquire_state_lock(cwd, "test", Some(&cache)).is_err());
+        fs::remove_dir_all(root).unwrap()
     }
 }

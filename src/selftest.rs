@@ -22,7 +22,7 @@ use crate::pathutil::path_to_string;
 ///
 /// Returns an error describing the first failed expectation or IO step.
 pub fn run_self_test() -> HookResult<()> {
-    let root = create_temp_dir("codex-path-rules")?;
+    let root = create_temp_dir("codex-claude-context")?;
     let cache = root.join("cache");
     let repo = root.join("repo");
 

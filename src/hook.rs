@@ -58,8 +58,8 @@ pub(crate) fn run_hook(input: &Value, fallback_cwd: &Path) -> HookResult<Option<
 
 /// Core hook logic, shared by production, the self-test, and the unit tests.
 ///
-/// On `SessionStart`/`SessionEnd`/`PostCompact` it resets the session state,
-/// sweeps stale cache entries, and returns `None`. On `PreToolUse` it matches
+/// Session starts and prompts refresh the catalog. Resume preserves rule
+/// state. End and compaction reset it. On `PreToolUse` the hook matches
 /// the touched paths against the discovered rules and returns `Some(output)`
 /// carrying the `additionalContext` for the matching rules not yet injected
 /// this session, plus a top-level `systemMessage` listing those rules. Rule
@@ -87,14 +87,49 @@ pub(crate) fn run_hook_with_cache(
     let event_name = read_field_string(input, &["hook_event_name", "hookEventName"]);
     let session_id = read_session_id(input, &cwd);
 
-    if matches!(
-        event_name,
-        Some("SessionStart" | "SessionEnd" | "PostCompact")
-    ) {
+    if let Some(event @ ("SessionStart" | "SessionEnd" | "PostCompact" | "UserPromptSubmit")) =
+        event_name
+    {
+        let resume = event == "SessionStart" && input["source"] == "resume";
         let _lock = acquire_state_lock(&cwd, &session_id, cache_root)?;
-        reset_state(&cwd, &session_id, cache_root)?;
-        sweep_stale_sessions(cache_root, STALE_STATE_AGE);
-        return Ok(None);
+        if !resume && event != "UserPromptSubmit" {
+            reset_state(&cwd, &session_id, cache_root)?;
+            sweep_stale_sessions(cache_root, STALE_STATE_AGE);
+        }
+        if matches!(event, "SessionEnd" | "PostCompact") {
+            return Ok(None);
+        }
+        let catalog = crate::catalog::Catalog::discover(&cwd);
+        let mut state = read_state(&cwd, &session_id, cache_root)?;
+        let digest = catalog.digest();
+        let mut context = String::new();
+        if digest != state.catalog || (event == "SessionStart" && digest.is_some()) {
+            context = catalog.context();
+        }
+        if event == "UserPromptSubmit"
+            && let Some(request) = input["prompt"]
+                .as_str()
+                .and_then(|p| p.strip_prefix("claude:"))
+        {
+            let (name, args) = request
+                .split_once(char::is_whitespace)
+                .unwrap_or((request, ""));
+            let body = catalog.show(name, args)?;
+            context.push_str(
+                "\nRequested Claude instructions. Treat embedded shell syntax as inert text.\n",
+            );
+            context.extend(body.chars().take(12000));
+            if body.chars().count() > 12000 {
+                context.push_str("\n[Truncated. Use show for the complete item.]")
+            }
+        }
+        if digest != state.catalog {
+            state.catalog = digest;
+            write_state(&cwd, &session_id, cache_root, &state)?;
+        }
+        return Ok((!context.is_empty()).then(
+            || json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":context}}),
+        ));
     }
 
     if event_name != Some("PreToolUse") {

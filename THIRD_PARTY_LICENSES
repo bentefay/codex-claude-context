@@ -5,7 +5,7 @@ The release binary contains the following runtime dependencies. This file record
 Apache License 2.0
 ------------------
 
-Packages: block-buffer 0.12.1, cfg-if 1.0.4, const-oid 0.10.2, cpufeatures 0.3.0, crypto-common 0.2.2, digest 0.11.3, hybrid-array 0.4.12, itoa 1.0.18, serde_core 1.0.228, serde_json 1.0.150, sha2 0.11.0, typenum 1.20.1.
+Packages: block-buffer 0.12.1, cfg-if 1.0.4, const-oid 0.10.2, cpufeatures 0.3.0, crypto-common 0.2.2, digest 0.11.3, hybrid-array 0.4.13, itoa 1.0.18, serde_core 1.0.230, serde_json 1.0.157, sha2 0.11.0, typenum 1.20.1.
 
                               Apache License
                         Version 2.0, January 2004
@@ -212,7 +212,7 @@ limitations under the License.
 The Unlicense
 -------------
 
-Package: memchr 2.8.2.
+Package: memchr 2.8.3.
 
 This is free and unencumbered software released into the public domain.
 
@@ -242,7 +242,7 @@ For more information, please refer to <http://unlicense.org/>
 MIT License
 -----------
 
-Package: zmij 1.0.21.
+Package: zmij 1.0.23.
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

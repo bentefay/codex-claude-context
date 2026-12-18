@@ -1,0 +1,65 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "codex-claude-context hook",
+            "timeout": 10,
+            "additionalContextLimit": 18000
+          }
+        ],
+        "matcher": "startup|resume|clear|compact"
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "codex-claude-context hook",
+            "timeout": 10,
+            "additionalContextLimit": 18000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "codex-claude-context hook",
+            "timeout": 10,
+            "additionalContextLimit": 18000
+          }
+        ],
+        "matcher": "^(Bash|apply_patch|Edit|Write|MultiEdit)$"
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "codex-claude-context hook",
+            "timeout": 10
+          }
+        ],
+        "matcher": "manual|auto"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "codex-claude-context hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

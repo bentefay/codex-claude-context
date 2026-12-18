@@ -1,8 +1,6 @@
 //! Glob matching for rule `paths:` patterns: `?`, `*`, `**`, and `{a,b}`
 //! brace alternation.
 
-use std::collections::HashSet;
-
 use crate::pathutil::{strip_dot_slash, to_posix};
 
 /// Match a POSIX-style path glob against a candidate path.
@@ -14,44 +12,45 @@ use crate::pathutil::{strip_dot_slash, to_posix};
 /// slashes with a leading `./` stripped.
 pub(crate) fn glob_matches(pattern: &str, candidate: &str) -> bool {
     let candidate = to_posix(candidate);
-    expand_braces(&to_posix(pattern)).iter().any(|expanded| {
-        let expanded = strip_dot_slash(expanded);
-        let mut failed = HashSet::new();
-        glob_matches_from(expanded.as_bytes(), 0, candidate.as_bytes(), 0, &mut failed)
+    if candidate.len() > 4096 {
+        return false;
+    }
+    expand_braces(&to_posix(pattern)).is_some_and(|variants| {
+        variants.iter().any(|expanded| {
+            matches_bytes(strip_dot_slash(expanded).as_bytes(), candidate.as_bytes())
+        })
     })
 }
 
-/// Expand brace alternations such as `a.{x,y}` into the concrete patterns
-/// `["a.x", "a.y"]`, taking the cartesian product across multiple groups.
-///
-/// Follows shell/native semantics: a `{...}` group without a top-level comma
-/// (e.g. `{x}`) is left literal, and an unbalanced brace disables expansion.
-fn expand_braces(pattern: &str) -> Vec<String> {
-    let Some(open) = pattern.find('{') else {
-        return vec![pattern.to_owned()];
-    };
-    let Some(close) = matching_brace(pattern, open) else {
-        return vec![pattern.to_owned()];
-    };
-
-    let alternatives = split_top_level_commas(&pattern[open + 1..close]);
-    if alternatives.len() < 2 {
-        return vec![pattern.to_owned()];
+/// Bound the entire expansion tree, including repeated identical alternatives.
+pub(crate) fn expand_braces(pattern: &str) -> Option<Vec<String>> {
+    if pattern.len() > 1024 {
+        return None;
     }
-
-    let prefix = &pattern[..open];
-    let suffix = &pattern[close + 1..];
+    let mut pending = vec![pattern.to_owned()];
     let mut expanded = Vec::new();
-    for alternative in alternatives {
-        let branch = format!("{prefix}{}{suffix}", alternative.trim());
-        for expansion in expand_braces(&branch) {
-            if !expanded.contains(&expansion) {
-                expanded.push(expansion);
+    let mut remaining = 1024usize;
+    while let Some(pattern) = pending.pop() {
+        if let Some(open) = pattern.find('{')
+            && let Some(close) = matching_brace(&pattern, open)
+        {
+            let alternatives = split_top_level_commas(&pattern[open + 1..close]);
+            if alternatives.len() > 1 {
+                remaining = remaining.checked_sub(alternatives.len())?;
+                for alternative in alternatives {
+                    pending.push(format!(
+                        "{}{}{}",
+                        &pattern[..open],
+                        alternative.trim(),
+                        &pattern[close + 1..]
+                    ));
+                }
+                continue;
             }
         }
+        expanded.push(pattern);
     }
-
-    expanded
+    Some(expanded)
 }
 
 /// Byte offset of the `}` closing the `{` at `open`, accounting for nested
@@ -107,79 +106,38 @@ pub(crate) fn split_top_level_commas(text: &str) -> Vec<&str> {
     parts
 }
 
-/// Recursive backtracking matcher backing [`glob_matches`].
-///
-/// `failed` memoizes `(pattern_index, candidate_index)` pairs already known not
-/// to match, which bounds the otherwise exponential backtracking of overlapping
-/// `*`/`**` wildcards to polynomial time.
-fn glob_matches_from(
-    pattern: &[u8],
-    pattern_index: usize,
-    candidate: &[u8],
-    candidate_index: usize,
-    failed: &mut HashSet<(usize, usize)>,
-) -> bool {
-    if failed.contains(&(pattern_index, candidate_index)) {
-        return false;
+/// Track reachable candidate offsets after each token, without recursion.
+fn matches_bytes(mut pattern: &[u8], path: &[u8]) -> bool {
+    let mut reachable = vec![false; path.len() + 1];
+    reachable[0] = true;
+    while let Some(&token) = pattern.first() {
+        if let Some(rest) = pattern.strip_prefix(b"**/") {
+            let mut seen = false;
+            for (i, &byte) in path.iter().enumerate() {
+                seen |= reachable[i];
+                reachable[i + 1] |= seen && byte == b'/';
+            }
+            pattern = rest;
+        } else if token == b'*' {
+            let recursive = pattern.starts_with(b"**");
+            for (i, &byte) in path.iter().enumerate() {
+                reachable[i + 1] |= reachable[i] && (recursive || byte != b'/');
+            }
+            pattern = &pattern[if recursive { 2 } else { 1 }..];
+        } else {
+            for (i, &byte) in path.iter().enumerate().rev() {
+                reachable[i + 1] = reachable[i]
+                    && (if token == b'?' {
+                        byte != b'/'
+                    } else {
+                        byte == token
+                    });
+            }
+            reachable[0] = false;
+            pattern = &pattern[1..];
+        }
     }
-
-    let matched = if pattern_index == pattern.len() {
-        candidate_index == candidate.len()
-    } else if pattern[pattern_index..].starts_with(b"**/") {
-        glob_matches_from(
-            pattern,
-            pattern_index + 3,
-            candidate,
-            candidate_index,
-            failed,
-        ) || candidate[candidate_index..]
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte == b'/')
-            .map(|(offset, _)| candidate_index + offset + 1)
-            .any(|next_index| {
-                glob_matches_from(pattern, pattern_index + 3, candidate, next_index, failed)
-            })
-    } else if pattern[pattern_index..].starts_with(b"**") {
-        (candidate_index..=candidate.len()).any(|next_index| {
-            glob_matches_from(pattern, pattern_index + 2, candidate, next_index, failed)
-        })
-    } else if pattern[pattern_index] == b'*' {
-        let segment_end = candidate[candidate_index..]
-            .iter()
-            .position(|byte| *byte == b'/')
-            .map_or(candidate.len(), |offset| candidate_index + offset);
-        (candidate_index..=segment_end).any(|next_index| {
-            glob_matches_from(pattern, pattern_index + 1, candidate, next_index, failed)
-        })
-    } else if pattern[pattern_index] == b'?' {
-        candidate
-            .get(candidate_index)
-            .is_some_and(|candidate_char| *candidate_char != b'/')
-            && glob_matches_from(
-                pattern,
-                pattern_index + 1,
-                candidate,
-                candidate_index + 1,
-                failed,
-            )
-    } else {
-        candidate
-            .get(candidate_index)
-            .is_some_and(|candidate_char| *candidate_char == pattern[pattern_index])
-            && glob_matches_from(
-                pattern,
-                pattern_index + 1,
-                candidate,
-                candidate_index + 1,
-                failed,
-            )
-    };
-
-    if !matched {
-        failed.insert((pattern_index, candidate_index));
-    }
-    matched
+    reachable[path.len()]
 }
 
 #[cfg(test)]

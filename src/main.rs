@@ -1,41 +1,47 @@
-//! CLI entry point: reads the hook payload from stdin and prints the hook
-//! output, failing open on any error (see the crate-level failure model in
-//! `lib.rs`).
-
 use std::env;
 use std::io::{self, Read};
 use std::process;
 
 fn main() {
-    let mut args = env::args().skip(1);
-    let first = args.next();
-    let extra = args.next();
-
-    match (first.as_deref(), extra) {
+    let name = env!("CARGO_BIN_NAME");
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let first = args.first();
+    let extra = args.get(1);
+    match (first.map(String::as_str), extra) {
         (Some("--self-test"), None) => {
-            match codex_path_rules::run_self_test() {
-                Ok(()) => println!("path-rules self-test passed"),
+            match codex_claude_context::run_self_test() {
+                Ok(()) => println!("{name} self-test passed"),
                 Err(error) => {
-                    eprintln!("[path-rules] self-test failed: {error}");
+                    eprintln!("[{name}] self-test failed: {error}");
                     process::exit(1);
                 }
             }
             return;
         }
         (Some("--version" | "-V"), None) => {
-            println!("codex-path-rules {}", env!("CARGO_PKG_VERSION"));
+            println!("{name} {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         (Some("--help" | "-h"), None) => {
             println!(
-                "codex-path-rules {}\n\nUsage: codex-path-rules [--help | --version | --self-test]\n\nReads a Codex hook payload from stdin and writes hook output to stdout.",
+                "{name} {}\n\nUsage: {name} [hook | list [--json] | show NAME [ARGS...] | rules PATH... | --help | --version | --self-test]\n\nReads a Codex hook payload from stdin and writes hook output to stdout.",
                 env!("CARGO_PKG_VERSION")
             );
             return;
         }
-        (None, None) => {}
+        (Some("list" | "show" | "rules"), _) => {
+            match codex_claude_context::inspect(&args) {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("{name}: {error}");
+                    process::exit(1)
+                }
+            }
+            return;
+        }
+        (None, None) | (Some("hook"), None) => {}
         _ => {
-            eprintln!("codex-path-rules: invalid arguments; use --help");
+            eprintln!("{name}: invalid arguments; use --help");
             process::exit(2);
         }
     }
@@ -44,7 +50,7 @@ fn main() {
     // tool call, so a runtime error is reported on stderr and the process
     // still exits 0. CLI validation and self-test failures may exit nonzero.
     if let Err(error) = run_cli() {
-        eprintln!("[path-rules] {error}");
+        eprintln!("[{name}] {error}");
     }
 }
 
@@ -52,10 +58,14 @@ fn main() {
 fn run_cli() -> Result<(), String> {
     let mut text = String::new();
     io::stdin()
+        .take(4 * 1024 * 1024 + 1)
         .read_to_string(&mut text)
         .map_err(|error| format!("failed to read stdin: {error}"))?;
 
-    if let Some(rendered) = codex_path_rules::run(&text)? {
+    if text.len() > 4 * 1024 * 1024 {
+        return Err("hook payload exceeds 4 MiB".into());
+    }
+    if let Some(rendered) = codex_claude_context::run(&text)? {
         println!("{rendered}");
     }
 
