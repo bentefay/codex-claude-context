@@ -126,7 +126,9 @@ def smoke(root):
                 raise RuntimeError("app-server closed")
             rpc(1, "initialize", dict(clientInfo=dict(name="context-smoke", version="1")))
             print('{"method":"initialized","params":{}}', file=server.stdin, flush=True)
-            hooks = rpc(2, "hooks/list", {})["data"][0]["hooks"]
+            listing = rpc(2, "hooks/list", {})
+            assert "clamping SessionEnd hook timeout" not in json.dumps(listing), listing
+            hooks = listing["data"][0]["hooks"]
             events = {hook["eventName"].lower() for hook in hooks if hook["enabled"]}
             assert {"sessionstart", "pretooluse", "userpromptsubmit", "sessionend", "postcompact"} <= events, events
             skills = rpc(3, "skills/list", dict(cwds=[str(repo)], forceReload=True))["data"][0]["skills"]

@@ -56,7 +56,7 @@
           {
             "type": "command",
             "command": "codex-claude-context hook",
-            "timeout": 10
+            "timeout": 3
           }
         ]
       }

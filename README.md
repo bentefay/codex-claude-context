@@ -269,7 +269,7 @@ statusMessage = "Refreshing Claude catalog"
 [[hooks.SessionEnd.hooks]]
 type = "command"
 command = "codex-claude-context hook"
-timeout = 10
+timeout = 3
 statusMessage = "Cleaning path rules state"
 
 # Compaction rewrites the context, so previously injected rules may be gone.

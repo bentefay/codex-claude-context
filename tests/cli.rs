@@ -283,6 +283,11 @@ fn plugin_matches_package_and_hook_contract() {
             hooks["hooks"][event][0]["hooks"][0]["command"],
             "codex-claude-context hook"
         );
+        assert_eq!(
+            hooks["hooks"][event][0]["hooks"][0]["timeout"],
+            if event == "SessionEnd" { 3 } else { 10 },
+            "{event} timeout"
+        );
     }
 }
 
